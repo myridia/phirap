@@ -5,6 +5,7 @@
 
 #define PHIRAP_MAX_TEXT 512
 #define PHIRAP_PROGRESS_FAILED 255
+#define PHIRAP_MESSAGE_EVENT "Message received"
 #define PHIRAP_PHOTO_LABEL "📷 Photo"
 #define PHIRAP_MAX_MESSAGES 1024
 #define PHIRAP_MAX_BUDDIES 512
@@ -168,6 +169,8 @@ bool_t cal_settings_rich(void);
 bool_t cal_settings_set_rich(const bool_t rich);
 uint32_t cal_settings_theme(void);
 bool_t cal_settings_set_theme(const uint32_t theme);
+bool_t cal_settings_tray(void);
+bool_t cal_settings_set_tray(const bool_t tray);
 uint32_t cal_settings_spelling(void);
 bool_t cal_settings_set_spelling(const uint32_t languages);
 bool_t cal_settings_window_size(const cal_window_t window, uint32_t *width, uint32_t *height);

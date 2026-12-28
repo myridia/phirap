@@ -97,6 +97,7 @@ Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use
 - Photos, voice messages, files, stickers and other kinds arrive as one line of text, for example "📷 Photo: caption" or "📄 File invoice.pdf"
 - **Settings → Message style**: *Rich* shows bubbles with bold and italic text and links that open in the browser; *Plain text* shows simple lines. A right-click on a bubble copies the message or the link
 - **Settings → Check spelling** (Linux): wrong words get a red wavy line in the write box, and a right-click offers suggestions and **Add to dictionary**. English, German and Spanish can be checked together; a word is right if one of them knows it. The dictionaries are the installed `hunspell-*` packages, and no text leaves the computer
+- **Icon near the clock** (Linux): a click shows or hides the contact list, or opens the chat with a new message (red dot); grey means not connected. Closing the contact list keeps Phirap running; **Quit Phirap** is in the right-click menu. It can be switched off in **Settings**
 - **Settings → Theme**: *Automatic*, *Light* or *Dark* (Linux; macOS follows the system), with a **Restart Now** button
 - Telegram photos show inside the chat (a click opens them large); **📎 Attach** sends a photo, an MP4 video or any other file up to 2 GB with an optional text; on Linux files can also be dropped into the chat. Received videos, voice messages and files are downloaded with a click
 - The main window remembers its size, and every contact has their own chat window size

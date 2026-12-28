@@ -8,6 +8,7 @@
 #include "spell.h"
 #include "text.h"
 #include "theme.h"
+#include "tray.h"
 #include "webp.h"
 
 #include <nappgui.h>
@@ -35,6 +36,7 @@
 #define CAL_PICTURE_MAX_BYTES 10485760
 #define CAL_PICTURE_MAX_SIDE 9000
 #define CAL_CAPTION_MAX 1000
+#define CAL_WAITING 64
 #define CAL_FILE_MAX_BYTES 2097152000u
 #define CAL_NO_ROW UINT32_MAX
 #define CAL_CHAT_WIDTH 480
@@ -195,6 +197,7 @@ struct _settingsform_t
     PopUp *style;
     PopUp *theme;
     Button *spelling[CAL_SPELL_LANGUAGES];
+    Button *tray;
     Cell *restart;
     bool_t restart_now;
     Label *result;
@@ -275,9 +278,18 @@ typedef struct _photo_t
     uint32_t version;
 } Photo;
 
+typedef struct _waiting_t
+{
+    uint32_t account;
+    char_t handle[128];
+} Waiting;
+
 struct _app_t
 {
     Window *window;
+    V2Df place;
+    Waiting waiting[CAL_WAITING];
+    uint32_t nwaiting;
     View *list;
     Font *list_font;
     Font *list_small;
@@ -4660,6 +4672,153 @@ static void i_OnMessageStyle(SettingsForm *form, Event *e)
     unref(e);
 }
 
+static uint32_t i_waiting_index(App *app, const Waiting *waiting)
+{
+    const uint32_t count = cal_backend_buddy_count(app->backend);
+    uint32_t i;
+
+    for (i = 0; i < count; i += 1)
+    {
+        const CalBuddy *buddy = cal_backend_buddy(app->backend, i);
+
+        if (buddy != NULL && buddy->account == waiting->account
+            && strcmp(buddy->handle, waiting->handle) == 0)
+            return i;
+    }
+    return PHIRAP_MAX_BUDDIES;
+}
+
+static void i_remove_waiting(App *app, const uint32_t index)
+{
+    app->nwaiting -= 1;
+    memmove(&app->waiting[index], &app->waiting[index + 1],
+            (app->nwaiting - index) * sizeof(Waiting));
+}
+
+static void i_add_waiting(App *app, const CalBuddy *buddy)
+{
+    Waiting *waiting;
+    uint32_t i;
+
+    for (i = 0; i < app->nwaiting; i += 1)
+    {
+        if (app->waiting[i].account == buddy->account
+            && strcmp(app->waiting[i].handle, buddy->handle) == 0)
+            return;
+    }
+    if (app->nwaiting == CAL_WAITING)
+        i_remove_waiting(app, 0);
+    waiting = &app->waiting[app->nwaiting];
+    waiting->account = buddy->account;
+    bstd_sprintf(waiting->handle, sizeof(waiting->handle), "%s", buddy->handle);
+    app->nwaiting += 1;
+}
+
+static void i_update_tray(App *app)
+{
+    uint32_t i;
+    uint32_t j;
+
+    for (i = 0; i < CAL_MAX_CHATS && app->nwaiting > 0; i += 1)
+    {
+        const Chat *chat = app->chats[i];
+
+        if (chat == NULL || cal_tray_is_active(view_native(chat->rich)) == 0)
+            continue;
+        for (j = 0; j < app->nwaiting; j += 1)
+        {
+            if (app->waiting[j].account == chat->account
+                && strcmp(app->waiting[j].handle, chat->handle) == 0)
+            {
+                i_remove_waiting(app, j);
+                break;
+            }
+        }
+    }
+    cal_tray_state(i_links(app) != 0 ? 1 : 0, app->nwaiting);
+}
+
+static void i_hide_main(App *app)
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    app->place = window_get_origin(app->window);
+    if (i_changed_size(app->window, app->opened, app->scale, &width, &height) == TRUE)
+        cal_settings_set_window_size(ekCAL_WINDOW_MAIN, width, height);
+}
+
+static void i_toggle_main(App *app)
+{
+    if (window_get_visible(app->window) == FALSE)
+    {
+        window_show(app->window);
+        if (app->place.x != 0 || app->place.y != 0)
+            window_origin(app->window, app->place);
+        cal_tray_raise(view_native(app->list));
+    }
+    else if (cal_tray_was_active() != 0)
+    {
+        i_hide_main(app);
+        window_hide(app->window);
+    }
+    else
+    {
+        cal_tray_raise(view_native(app->list));
+    }
+}
+
+static void i_OnTray(void *data, int action)
+{
+    App *app = (App *)data;
+
+    if (action == CAL_TRAY_QUIT)
+    {
+        osapp_finish();
+        return;
+    }
+    while (action == CAL_TRAY_CLICK && app->nwaiting > 0)
+    {
+        const uint32_t index = i_waiting_index(app, &app->waiting[0]);
+
+        i_remove_waiting(app, 0);
+        if (index < PHIRAP_MAX_BUDDIES)
+        {
+            i_open_chat(app, index);
+            i_update_tray(app);
+            return;
+        }
+    }
+    i_toggle_main(app);
+}
+
+static void i_OnMainClose(App *app, Event *e)
+{
+    if (cal_tray_visible() != 0)
+        i_hide_main(app);
+    else
+        osapp_finish();
+    unref(e);
+}
+
+static void i_OnShowTray(SettingsForm *form, Event *e)
+{
+    const bool_t tray = button_get_state(form->tray) == ekGUI_ON ? TRUE : FALSE;
+
+    if (tray == TRUE)
+        cal_tray_create(view_native(form->app->list), i_OnTray, form->app);
+    else
+        cal_tray_destroy();
+    i_update_tray(form->app);
+    if (cal_settings_set_tray(tray) == FALSE)
+        label_text(form->result, "Could not save the settings.");
+    else
+        label_text(form->result, tray == TRUE
+                                     ? "Closing the contact list now keeps Phirap running."
+                                     : "Closing the contact list now quits Phirap.");
+    unref(e);
+}
+
 static void i_OnSpelling(SettingsForm *form, Event *e)
 {
     uint32_t languages = 0;
@@ -4813,7 +4972,23 @@ static void i_OnSettings(App *app, Event *e)
     layout_hmargin(size_row, 0, 8);
     layout_hexpand(size_row, 1);
     layout_layout(layout, size_row, 0, 0);
-    layout_button(layout, show_log, 0, 1);
+    if (cal_tray_available() != 0)
+    {
+        Layout *checks = layout_create(1, 2);
+
+        form.tray = i_new_check();
+        button_text(form.tray, "Show an icon near the clock and keep running when closed");
+        button_state(form.tray, cal_settings_tray() == TRUE ? ekGUI_ON : ekGUI_OFF);
+        button_OnClick(form.tray, listener(&form, i_OnShowTray, SettingsForm));
+        layout_button(checks, show_log, 0, 0);
+        layout_button(checks, form.tray, 0, 1);
+        layout_vmargin(checks, 0, 8);
+        layout_layout(layout, checks, 0, 1);
+    }
+    else
+    {
+        layout_button(layout, show_log, 0, 1);
+    }
     layout_label(layout, result, 0, 2);
     layout_button(buttons, restart, 0, 0);
     form.restart = layout_cell(buttons, 0, 0);
@@ -5052,7 +5227,7 @@ App *phirap_create(void)
 
     window_title(app->window, "Phirap Messenger");
     window_origin(app->window, v2df(180, 140));
-    window_OnClose(app->window, listener(app, i_OnClose, App));
+    window_OnClose(app->window, listener(app, i_OnMainClose, App));
 
     button_text(add, "+");
     button_width(add, 32 * i_scale);
@@ -5131,6 +5306,8 @@ App *phirap_create(void)
     }
 
     window_show(app->window);
+    if (cal_settings_tray() == TRUE)
+        cal_tray_create(view_native(app->list), i_OnTray, app);
 
     return app;
 }
@@ -5154,7 +5331,9 @@ void phirap_destroy(App **app)
     if ((*app)->rows != NULL)
         free((*app)->rows);
 
-    if (i_changed_size((*app)->window, (*app)->opened, (*app)->scale, &width, &height) == TRUE)
+    cal_tray_destroy();
+    if (window_get_visible((*app)->window) == TRUE
+        && i_changed_size((*app)->window, (*app)->opened, (*app)->scale, &width, &height) == TRUE)
         cal_settings_set_window_size(ekCAL_WINDOW_MAIN, width, height);
     window_destroy(&(*app)->window);
     for (i = 0; i < PHIRAP_MAX_BUDDIES; i += 1)
@@ -5229,6 +5408,9 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
                 text = "Message received";
             if (event.type != ekCAL_EVENT_CONNECTION)
                 buddy = cal_backend_buddy(app->backend, event.buddy);
+            if (buddy != NULL && event.type == ekCAL_EVENT_MESSAGE
+                && strcmp(event.text, PHIRAP_MESSAGE_EVENT) == 0)
+                i_add_waiting(app, buddy);
             if (text[0] != '\0' && event.type != ekCAL_EVENT_CONTACTS)
             {
                 char_t line[400];
@@ -5273,6 +5455,7 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
             i_layout_rich(chat, chat->shown_width);
     }
 
+    i_update_tray(app);
     links = i_links(app);
     if (app->links != links)
         i_accounts_changed(app);

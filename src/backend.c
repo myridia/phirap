@@ -410,7 +410,7 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
             if (index < PHIRAP_MAX_BUDDIES)
             {
                 i_add_message(backend, index, FALSE, event.body, NULL);
-                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, "Message received");
+                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, PHIRAP_MESSAGE_EVENT);
             }
         }
         else if (event.type == ekCAL_XMPP_EVENT_CONNECTION)
@@ -515,7 +515,7 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
                     message->remote = cal_text_copy(event.remote);
                     message->size = event.size;
                 }
-                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, "Message received");
+                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, PHIRAP_MESSAGE_EVENT);
             }
         }
         else if (event.type == ekCAL_TG_EVENT_IMAGE)
@@ -2510,6 +2510,7 @@ typedef struct _settings_t
     uint32_t text_size;
     uint32_t theme;
     uint32_t spelling;
+    bool_t tray;
     uint32_t width[2];
     uint32_t height[2];
 } Settings;
@@ -2524,6 +2525,7 @@ static void i_read_settings(Settings *settings)
     settings->show_log = TRUE;
     settings->rich = TRUE;
     settings->spelling = 3;
+    settings->tray = TRUE;
     if (i_settings_path(path, sizeof(path)) == FALSE)
         return;
     file = fopen(path, "rb");
@@ -2546,6 +2548,8 @@ static void i_read_settings(Settings *settings)
         }
         else if (strncmp(line, "show_log=", 9) == 0)
             settings->show_log = line[9] == '0' ? FALSE : TRUE;
+        else if (strncmp(line, "tray=", 5) == 0)
+            settings->tray = line[5] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "rich=", 5) == 0)
             settings->rich = line[5] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "text_size=", 10) == 0 && line[10] >= '0' && line[10] <= '3')
@@ -2569,11 +2573,11 @@ static bool_t i_write_settings(const Settings *settings)
     file = fopen(path, "wb");
     if (file == NULL)
         return FALSE;
-    written = fprintf(file, "show_log=%d\ntext_size=%u\nrich=%d\ntheme=%u\nspelling=%u\n"
+    written = fprintf(file, "show_log=%d\ntext_size=%u\nrich=%d\ntheme=%u\nspelling=%u\ntray=%d\n"
                       "main_window=%ux%u\nchat_window=%ux%u\n",
                       settings->show_log == TRUE ? 1 : 0, (unsigned int)settings->text_size,
                       settings->rich == TRUE ? 1 : 0, (unsigned int)settings->theme,
-                      (unsigned int)settings->spelling,
+                      (unsigned int)settings->spelling, settings->tray == TRUE ? 1 : 0,
                       (unsigned int)settings->width[ekCAL_WINDOW_MAIN],
                       (unsigned int)settings->height[ekCAL_WINDOW_MAIN],
                       (unsigned int)settings->width[ekCAL_WINDOW_CHAT],
@@ -2631,6 +2635,23 @@ bool_t cal_settings_set_rich(const bool_t rich)
 
     i_read_settings(&settings);
     settings.rich = rich;
+    return i_write_settings(&settings);
+}
+
+bool_t cal_settings_tray(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.tray;
+}
+
+bool_t cal_settings_set_tray(const bool_t tray)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.tray = tray;
     return i_write_settings(&settings);
 }
 
