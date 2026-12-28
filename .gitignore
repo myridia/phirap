@@ -1,11 +1,19 @@
 # Prerequisites
 *.d
-
+build/
+dist/
 # Object files
 *.o
 *.ko
 *.obj
 *.elf
+nappgui_src/
+telegram-app.json
+vendor/windows-deps/
+phirap-telegram/
+phirap-telegram-test-*/
+calantas-telegram/
+calantas-telegram-test-*/
 
 # Linker output
 *.ilk
@@ -53,3 +61,5 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+!whatsapp/go.mod

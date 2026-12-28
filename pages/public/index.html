@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phirap Messenger</title>
+<meta name="description" content="A basic desktop messenger with a classic buddy list for XMPP and Telegram, written in C with NAppGUI.">
+<link rel="icon" href="img/phirap.svg" type="image/svg+xml">
+<style>
+body { margin: 0; background: #10243a; color: #e8eef4; font: 17px/1.6 system-ui, sans-serif; }
+main { max-width: 44rem; margin: 0 auto; padding: 3rem 1.25rem; }
+h1 { margin: 1rem 0 0.5rem; }
+h2 { margin-top: 2.5rem; color: #f2b544; }
+a { color: #7fd1c1; }
+pre { background: #0a1828; padding: 1rem; overflow-x: auto; border-radius: 6px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid #2b4560; }
+</style>
+</head>
+<body>
+<main>
+<img src="img/phirap.svg" alt="Phirap Messenger" width="120" height="120">
+<h1>Phirap Messenger</h1>
+<p>Phirap (<span lang="th">พิราบ</span>) is Thai for pigeon, the bird that carried messages long before the internet. Say <em>pee-RAHP</em>.</p>
+<p>A basic desktop messenger with the classic Pidgin-style buddy list, written in C with NAppGUI. For Linux, macOS and Windows.</p>
+<p><a href="https://github.com/myridia/phirap">Source code on GitHub</a></p>
+
+<h2>Features</h2>
+<ul>
+<li>Buddy list with status and search</li>
+<li>Conversations in tabs or in separate windows</li>
+<li>Several XMPP, Telegram and WhatsApp accounts online at the same time, with all contacts in one list</li>
+<li>Accounts, buddies and recent messages are kept between runs</li>
+</ul>
+
+<h2>Protocols</h2>
+<table>
+<thead><tr><th>Protocol</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>XMPP (libstrophe)</td><td>Implemented, optional build</td></tr>
+<tr><td>Telegram (TDLib)</td><td>Implemented, optional build</td></tr>
+<tr><td>WhatsApp (whatsmeow)</td><td>Text messages, photos and files, needs Go to build</td></tr>
+<tr><td>IRC</td><td>Planned</td></tr>
+<tr><td>ActivityPub via Mastodon API</td><td>Planned</td></tr>
+<tr><td>Raw ActivityPub</td><td>Planned later</td></tr>
+<tr><td>Nostr private chat (NIP-17)</td><td>Planned</td></tr>
+</tbody>
+</table>
+
+<h2>Build</h2>
+<pre><code>git clone https://github.com/myridia/phirap.git
+cd phirap
+./ask.sh</code></pre>
+<p>Task 8 installs the dependencies. Task 4 builds and runs the app.</p>
+
+<h2>License</h2>
+<p>GPL-3.0</p>
+</main>
+</body>
+</html>
