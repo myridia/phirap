@@ -1,0 +1,132 @@
+name: Windows
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (leave empty to skip release)'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag from caller (leave empty to use pushed tag)'
+        required: false
+        type: string
+    secrets:
+      API_ID:
+        required: true
+      API_HASH:
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+  packages: none
+
+jobs:
+  build:
+    if: github.repository_owner == 'myridia'
+    runs-on: windows-latest
+    steps:
+      - name: Nappgui
+        run: |
+          git clone --depth 1 https://github.com/frang75/nappgui_src.git
+          cd nappgui_src
+          cmake -S . -B build -DNAPPGUI_DEMO=NO
+          cmake --build build --config Release -j 4
+          cmake --install build --config Release --prefix C:/nappgui
+
+      - name: Dependencies
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install tdlib:x64-windows
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clean
+        shell: bash
+        run: rm -rf build dist
+
+      - name: libstrophe
+        shell: pwsh
+        run: |
+          $deps = Join-Path $pwd "vendor\windows-deps"
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+          $packages = @(
+            @("libstrophe", "xpv0.9.1.7", "libstrophe-xpv0.9.1.7-vc143-Windows-amd64-xpro.tar.xz"),
+            @("libexpat", "xpv2.2.5.5", "libexpat-xpv2.2.5.5-vc143-Windows-amd64-xpro.tar.xz"),
+            @("openssl", "xpv1.1.1l.6", "openssl-xpv1.1.1l.6-vc143-Windows-amd64-xpro.tar.xz")
+          )
+          foreach ($package in $packages) {
+            $repo = $package[0]
+            $tag = $package[1]
+            $file = $package[2]
+            $url = "https://github.com/externpro/$repo/releases/download/$tag/$file"
+            $archive = Join-Path $deps $file
+            Invoke-WebRequest -Uri $url -OutFile $archive
+            tar -xJf $archive -C $deps --strip-components=1
+            Remove-Item $archive
+          }
+
+      - name: Telegram app config
+        shell: bash
+        env:
+          TELEGRAM_API_ID: ${{ secrets.API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          if [ -z "$TELEGRAM_API_ID" ] || [ -z "$TELEGRAM_API_HASH" ]; then
+            echo "API_ID and API_HASH secrets are required"
+            exit 1
+          fi
+          printf '{\n  "api_id": "%s",\n  "api_hash": "%s"\n}\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > telegram-app.json
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT 'scripts/buildsystems/vcpkg.cmake'
+          $vcpkgPrefix = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed\x64-windows'
+          $deps = Join-Path $pwd "vendor\windows-deps"
+          cmake -S . -B build -DCMAKE_INSTALL_PREFIX=C:/nappgui -Dnappgui_DIR=C:/nappgui/cmake "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows "-DCMAKE_PREFIX_PATH=$deps;$vcpkgPrefix"
+          cmake --build build --config Release
+          Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\*.dll" | Where-Object { $_.Name -match '^(tdjson|libcrypto|libssl|zlib1)' } | Copy-Item -Destination "build\Release\bin"
+          dir build/Release/bin
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$tag" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "No release tag (not a tag push and no tag input); skipping release"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release
+        if: steps.release.outputs.publish == 'true'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: 'build/Release/bin/phirap.exe'
+          tag: ${{ steps.release.outputs.tag }}
+          overwrite: true
+          file_glob: true
+
+      - name: Release runtime
+        if: steps.release.outputs.publish == 'true'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: 'build/Release/bin/*.dll'
+          tag: ${{ steps.release.outputs.tag }}
+          overwrite: true
+          file_glob: true
