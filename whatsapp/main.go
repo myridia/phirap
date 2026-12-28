@@ -34,6 +34,7 @@ const (
 
 type outgoing struct {
 	chat string
+	id   string
 	text string
 }
 
@@ -341,7 +342,7 @@ func (b *bridge) receive(evt *events.Message) {
 	id := localID(evt.Info)
 	when := strconv.FormatInt(evt.Info.Timestamp.Unix(), 10)
 	if found == nil {
-		emit("message", chat.String(), name, when, own, text, id, "", "0", "0", "0", "0")
+		emit("message", chat.String(), name, when, own, text, id, "", "0", "0", "0", "0", evt.Info.ID)
 		return
 	}
 	loading := "0"
@@ -350,7 +351,7 @@ func (b *bridge) receive(evt *events.Message) {
 	}
 	emit("message", chat.String(), name, when, own, text, id, found.token,
 		strconv.FormatUint(found.size, 10), strconv.FormatUint(uint64(found.width), 10),
-		strconv.FormatUint(uint64(found.height), 10), loading)
+		strconv.FormatUint(uint64(found.height), 10), loading, evt.Info.ID)
 	if found.photo {
 		go b.fetch(chat.String(), id, found)
 	}
@@ -361,8 +362,11 @@ func (b *bridge) sendLoop() {
 		jid, err := types.ParseJID(item.chat)
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-			_, err = b.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(item.text)})
+			sent, failed := b.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(item.text)})
 			cancel()
+			if err = failed; err == nil {
+				emit("sent", item.chat, item.id, sent.ID)
+			}
 		}
 		if err != nil {
 			emit("undelivered", item.chat)
@@ -407,9 +411,9 @@ func main() {
 			go b.stateLoop()
 			go b.avatarLoop()
 			go b.connect()
-		case fields[0] == "send" && len(fields) == 3 && b.client != nil:
+		case fields[0] == "send" && len(fields) == 4 && b.client != nil:
 			select {
-			case b.sends <- outgoing{chat: fields[1], text: fields[2]}:
+			case b.sends <- outgoing{chat: fields[1], id: fields[2], text: fields[3]}:
 			default:
 				emit("undelivered", fields[1])
 			}
@@ -423,6 +427,8 @@ func main() {
 			default:
 				emit("mediafailed", item.chat, item.id, "Too many files at once. Please wait a little.")
 			}
+		case fields[0] == "revoke" && len(fields) == 4 && b.client != nil:
+			go b.revoke(fields[1], fields[2], fields[3])
 		case fields[0] == "fetch" && len(fields) == 4 && b.client != nil:
 			go b.fetchToken(fields[1], fields[2], fields[3])
 		case (fields[0] == "attend" && len(fields) == 2 || fields[0] == "writing" && len(fields) == 3) && b.client != nil:

@@ -24,7 +24,10 @@ typedef enum _cal_tg_event_type_t
     ekCAL_TG_EVENT_PROGRESS,
     ekCAL_TG_EVENT_SEEN,
     ekCAL_TG_EVENT_LAST,
-    ekCAL_TG_EVENT_TYPING
+    ekCAL_TG_EVENT_TYPING,
+    ekCAL_TG_EVENT_SENT,
+    ekCAL_TG_EVENT_REVOKED,
+    ekCAL_TG_EVENT_REVOKE_FAILED
 } cal_tg_event_type_t;
 
 typedef enum _cal_tg_out_type_t
@@ -34,7 +37,8 @@ typedef enum _cal_tg_out_type_t
     ekCAL_TG_OUT_PHOTO,
     ekCAL_TG_OUT_FILE,
     ekCAL_TG_OUT_FETCH,
-    ekCAL_TG_OUT_WRITING
+    ekCAL_TG_OUT_WRITING,
+    ekCAL_TG_OUT_REVOKE
 } cal_tg_out_type_t;
 
 typedef struct _cal_tg_event_t
@@ -82,9 +86,12 @@ cal_login_state_t cal_telegram_login_state(TelegramBackend *backend, char_t *not
 bool_t cal_telegram_login_send(TelegramBackend *backend, const char_t *secret);
 bool_t cal_telegram_is_connected(const TelegramBackend *backend);
 bool_t cal_telegram_pop_event(TelegramBackend *backend, CalTelegramEvent *event);
-bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const char_t *text);
-bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, const char_t *path,
-                               const uint32_t width, const uint32_t height, const char_t *caption);
+bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                         const char_t *text);
+bool_t cal_telegram_revoke(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                           const char_t *server);
+bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                               const char_t *path, const uint32_t width, const uint32_t height, const char_t *caption);
 bool_t cal_telegram_send_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
                               const CalFile *file);
 bool_t cal_telegram_fetch_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,

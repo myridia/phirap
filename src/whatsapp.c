@@ -1,4 +1,5 @@
 #include "whatsapp.h"
+#include "process.h"
 #include "text.h"
 
 #include <nappgui.h>
@@ -14,7 +15,7 @@
 #else
 #define CAL_WA_HELPER "phirap-whatsapp"
 #endif
-#define CAL_WA_FIELDS 12
+#define CAL_WA_FIELDS 13
 #define CAL_WA_READ 4096
 #define CAL_WA_LINE_MAX 4194304
 
@@ -22,7 +23,7 @@ struct _whatsapp_backend_t
 {
     Thread *thread;
     Mutex *mutex;
-    Proc *proc;
+    CalProcess *process;
     bool_t connected;
     bool_t stopping;
     CalWhatsappEvent events[CAL_WA_MAX_EVENTS];
@@ -49,37 +50,6 @@ static bool_t i_helper_path(char_t *path, const uint32_t size)
     if (strlen(program) + strlen(CAL_WA_HELPER) + 1 > size)
         return FALSE;
     bstd_sprintf(path, size, "%s%s", program, CAL_WA_HELPER);
-    return TRUE;
-}
-
-static bool_t i_command(char_t *command, const uint32_t size)
-{
-    char_t path[1100];
-#if !defined(_WIN32)
-    const char_t *p;
-    uint32_t n;
-#endif
-
-    if (i_helper_path(path, sizeof(path)) == FALSE)
-        return FALSE;
-#if defined(_WIN32)
-    if (strlen(path) + 3 > size)
-        return FALSE;
-    bstd_sprintf(command, size, "\"%s\"", path);
-#else
-    n = bstd_sprintf(command, size, "exec '");
-    for (p = path; *p != '\0'; p += 1)
-    {
-        if (n + 8 > size)
-            return FALSE;
-        if (*p == '\'')
-            n += bstd_sprintf(command + n, size - n, "'\\''");
-        else
-            command[n++] = *p;
-    }
-    command[n++] = '\'';
-    command[n] = '\0';
-#endif
     return TRUE;
 }
 
@@ -129,13 +99,13 @@ static bool_t i_write(WhatsappBackend *backend, const char_t *text)
     const byte_t *data = (const byte_t *)text;
     uint32_t left = (uint32_t)strlen(text);
 
-    if (backend->proc == NULL)
+    if (backend->process == NULL)
         return FALSE;
     while (left > 0)
     {
-        uint32_t written = 0;
+        unsigned int written = 0;
 
-        if (bproc_write(backend->proc, data, left, &written, NULL) == FALSE || written == 0)
+        if (cal_process_write(backend->process, data, left, &written) == 0 || written == 0)
             return FALSE;
         data += written;
         left -= written;
@@ -308,6 +278,8 @@ static void i_process_line(WhatsappBackend *backend, char_t *line)
             event.width = (uint32_t)strtoul(fields[9], NULL, 10);
             event.height = (uint32_t)strtoul(fields[10], NULL, 10);
             event.progress = strcmp(fields[11], "1") == 0 ? 1 : 0;
+            if (count >= 13)
+                i_copy_name(event.text, sizeof(event.text), fields[12]);
         }
     }
     else if ((strcmp(fields[0], "image") == 0 || strcmp(fields[0], "file") == 0) && count >= 4)
@@ -357,6 +329,20 @@ static void i_process_line(WhatsappBackend *backend, char_t *line)
             return;
         bstd_sprintf(event.text, sizeof(event.text), "%s", fields[2]);
     }
+    else if (strcmp(fields[0], "sent") == 0 && count >= 4)
+    {
+        event.type = ekCAL_WA_EVENT_SENT;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        i_copy_name(event.id, sizeof(event.id), fields[2]);
+        i_copy_name(event.text, sizeof(event.text), fields[3]);
+    }
+    else if ((strcmp(fields[0], "revoked") == 0 || strcmp(fields[0], "revokefailed") == 0) && count >= 3)
+    {
+        event.type = strcmp(fields[0], "revoked") == 0 ? ekCAL_WA_EVENT_REVOKED
+                                                       : ekCAL_WA_EVENT_REVOKE_FAILED;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        i_copy_name(event.id, sizeof(event.id), fields[2]);
+    }
     else if (strcmp(fields[0], "undelivered") == 0 && count >= 2)
     {
         event.type = ekCAL_WA_EVENT_UNDELIVERED;
@@ -375,10 +361,10 @@ static uint32_t i_thread_main(WhatsappBackend *backend)
     size_t length = 0;
     size_t size = 0;
     byte_t data[CAL_WA_READ];
-    uint32_t received = 0;
+    unsigned int received = 0;
     bool_t stopping;
 
-    while (bproc_read(backend->proc, data, sizeof(data), &received, NULL) == TRUE)
+    while (cal_process_read(backend->process, data, sizeof(data), &received) != 0)
     {
         uint32_t i;
 
@@ -445,17 +431,16 @@ static void i_clear_events(WhatsappBackend *backend)
 
 static void i_stop(WhatsappBackend *backend, const char_t *command)
 {
-    if (backend->proc == NULL)
+    if (backend->process == NULL)
         return;
     bmutex_lock(backend->mutex);
     backend->stopping = TRUE;
     bmutex_unlock(backend->mutex);
     i_write(backend, command);
-    bproc_write_close(backend->proc);
+    cal_process_end_input(backend->process);
     bthread_wait(backend->thread);
     bthread_close(&backend->thread);
-    bproc_wait(backend->proc);
-    bproc_close(&backend->proc);
+    cal_process_finish(&backend->process);
     backend->connected = FALSE;
     i_clear_events(backend);
 }
@@ -487,16 +472,16 @@ bool_t cal_whatsapp_available(void)
 
 bool_t cal_whatsapp_connect(WhatsappBackend *backend, const char_t *folder, const bool_t login)
 {
-    char_t command[2400];
+    char_t path[1100];
     const char_t *fields[3];
 
     if (backend == NULL || folder == NULL || folder[0] == '\0')
         return FALSE;
     cal_whatsapp_disconnect(backend);
-    if (cal_whatsapp_available() == FALSE || i_command(command, sizeof(command)) == FALSE)
+    if (cal_whatsapp_available() == FALSE || i_helper_path(path, sizeof(path)) == FALSE)
         return FALSE;
-    backend->proc = bproc_exec(command, NULL);
-    if (backend->proc == NULL)
+    backend->process = cal_process_start(path);
+    if (backend->process == NULL)
         return FALSE;
     backend->stopping = FALSE;
     backend->connected = FALSE;
@@ -536,16 +521,32 @@ bool_t cal_whatsapp_pop_event(WhatsappBackend *backend, CalWhatsappEvent *event)
     return popped;
 }
 
-bool_t cal_whatsapp_send(WhatsappBackend *backend, const char_t *jid, const char_t *text)
+bool_t cal_whatsapp_send(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                         const char_t *text)
 {
-    const char_t *fields[3];
+    const char_t *fields[4];
 
     if (cal_whatsapp_is_connected(backend) == FALSE)
         return FALSE;
     fields[0] = "send";
     fields[1] = jid;
-    fields[2] = text;
-    return i_write_line(backend, fields, 3);
+    fields[2] = id;
+    fields[3] = text;
+    return i_write_line(backend, fields, 4);
+}
+
+bool_t cal_whatsapp_revoke(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                           const char_t *server)
+{
+    const char_t *fields[4];
+
+    if (cal_whatsapp_is_connected(backend) == FALSE)
+        return FALSE;
+    fields[0] = "revoke";
+    fields[1] = jid;
+    fields[2] = id;
+    fields[3] = server;
+    return i_write_line(backend, fields, 4);
 }
 
 bool_t cal_whatsapp_send_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,

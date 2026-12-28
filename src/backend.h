@@ -58,6 +58,8 @@ typedef struct _cal_message_t
     uint64_t size;
     uint32_t progress;
     char_t id[32];
+    char_t *server;
+    uint64_t sent;
     bool_t own;
 } CalMessage;
 
@@ -190,6 +192,9 @@ bool_t cal_backend_set_chat_size(Backend *backend, const uint32_t index, const u
                                  const uint32_t height);
 uint32_t cal_backend_message_count(const Backend *backend, uint32_t buddy);
 const CalMessage *cal_backend_message(const Backend *backend, uint32_t buddy, uint32_t index);
+const char_t *cal_backend_revoke_problem(const Backend *backend, uint32_t buddy, uint32_t message);
+bool_t cal_backend_revoke(Backend *backend, uint32_t buddy, uint32_t message);
+bool_t cal_backend_delete_messages(Backend *backend, uint32_t buddy, uint32_t first, uint32_t count);
 bool_t cal_backend_set_status(Backend *backend, cal_status_t status, const char_t *text);
 cal_status_t cal_backend_status(const Backend *backend);
 const char_t *cal_backend_status_text(const Backend *backend);

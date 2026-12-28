@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "drop.h"
 #include "emotions.h"
+#include "keys.h"
 #include "link.h"
 #include "mp4.h"
 #include "spell.h"
@@ -28,6 +29,10 @@
 #define CAL_LOG_SIZE 16384
 #define CAL_LOG_HEIGHT 160
 #define CAL_TEXT_LARGER 2
+#define CAL_INPUT_LINES 2
+#define CAL_DELETE_YES 1000
+#define CAL_BAR_HEIGHT 28
+#define CAL_BAR_MENUS 3
 #define CAL_BUDDY_ROW_HEIGHT 44
 #define CAL_PHOTO_SIZE 36
 #define CAL_PHOTO_MAX_BYTES 1048576
@@ -56,8 +61,10 @@
 #define CAL_TAB_ARROW 28
 #if defined(__MACOS__)
 #define CAL_TAB_KEY ekMKEY_COMMAND
+#define CAL_COPY_HINT "Text marked. Copy it with Cmd+C or a right-click."
 #else
 #define CAL_TAB_KEY ekMKEY_CONTROL
+#define CAL_COPY_HINT "Text marked. Copy it with Ctrl+C or a right-click."
 #endif
 #define CAL_MAX_SPANS 96
 #define CAL_MAX_WORD 250
@@ -71,6 +78,7 @@
 #define CAL_EMOTION_SIZE 26
 
 typedef struct _chat_t Chat;
+typedef struct _chatbar_t ChatBar;
 typedef struct _account_t Account;
 typedef struct _accountmanager_t AccountManager;
 typedef struct _buddyform_t BuddyForm;
@@ -85,11 +93,15 @@ typedef struct _emotionform_t EmotionForm;
 typedef struct _photoform_t PhotoForm;
 
 static void i_build_menu(App *app);
+static Layout *i_layout_with_bar(ChatBar *bar, App *app, Chat *chat, Layout *content);
 static void i_refresh_accounts_menu(App *app);
 static const char_t *i_protocol_name(const char_t *protocol);
 static uint32_t i_protocol_index(const char_t *protocol);
 static void i_select_tab(App *app, Chat *chat);
 static void i_focus_input(App *app, Chat *chat);
+static void i_refresh_chat(Chat *chat);
+static bool_t i_ask_delete(Chat *chat, const char_t *text);
+static void i_show_notice(Chat *chat, const char_t *text);
 
 typedef struct _span_t
 {
@@ -124,11 +136,28 @@ typedef struct _bubble_t
     uint32_t count;
     bool_t image;
     bool_t file;
+    bool_t whole;
 } Bubble;
+
+typedef struct _place_t
+{
+    uint32_t message;
+    uint32_t offset;
+    const char_t *text;
+} Place;
+
+struct _chatbar_t
+{
+    App *app;
+    Chat *chat;
+    View *view;
+    uint32_t hover;
+};
 
 struct _chat_t
 {
     App *app;
+    ChatBar bar;
     Window *window;
     bool_t tabbed;
     bool_t behind;
@@ -151,12 +180,20 @@ struct _chat_t
     S2Df opened;
     real32_t scale;
     bool_t resize;
-    uint32_t menu_message;
+    Place mark_from;
+    Place mark_to;
+    V2Df mark_down;
+    bool_t marked;
+    bool_t marking;
+    bool_t mark_ready;
+    bool_t mark_done;
+    Place menu_place;
     char_t menu_link[CAL_LINK_SIZE];
     char_t hover_link[CAL_LINK_SIZE];
     Edit *input;
     Label *writer;
     char_t writer_text[160];
+    bool_t tidy;
     uint32_t typed;
     uint64_t typed_at;
     uint64_t writing_at;
@@ -380,6 +417,7 @@ struct _app_t
     Chat *focus_chat;
     Window *tab_window;
     View *tab_bar;
+    ChatBar tab_menu;
     Layout *tab_pages;
     Chat *tabs[CAL_MAX_CHATS];
     uint32_t ntabs;
@@ -408,6 +446,7 @@ struct _app_t
 
 static const real32_t i_SCALES[] = {1.f, 1.25f, 1.5f, 2.f};
 static real32_t i_scale = 1.f;
+static const char_t *i_BAR_MENUS[CAL_BAR_MENUS] = {"Conversation", "Edit", "Options"};
 static Font *i_ui_font = NULL;
 
 static void i_set_text_size(const uint32_t size)
@@ -2115,6 +2154,57 @@ static void i_image_size(const CalMessage *message, const real32_t limit, Bubble
     bubble->image_height = (real32_t)message->image_height * scale;
 }
 
+static void i_need_runs(Chat *chat, const uint32_t index, const CalMessage *message)
+{
+    Bubble *bubble = &chat->bubbles[index];
+    real32_t width = 0;
+    real32_t height = 0;
+
+    if (bubble->whole == FALSE || bubble->count > 0)
+        return;
+    bubble->first = chat->run_count;
+    i_layout_words(chat, message->text, NULL, 0, 0, i_text_limit(chat->rich_width) * 2, &width, &height);
+    bubble->count = chat->run_count - bubble->first;
+}
+
+static bool_t i_find_place(const Chat *chat, Place *place)
+{
+    const uint32_t count = cal_backend_message_count(chat->app->backend, chat->index);
+    const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, place->message);
+    uint32_t size;
+    uint32_t i;
+
+    for (i = 0; i < count && (message == NULL || message->text != place->text); i += 1)
+    {
+        message = cal_backend_message(chat->app->backend, chat->index, i);
+        place->message = i;
+    }
+    if (message == NULL || message->text != place->text)
+        return FALSE;
+    size = (uint32_t)strlen(message->text);
+    if (place->offset > size)
+        place->offset = size;
+    return TRUE;
+}
+
+static bool_t i_marked(const Chat *chat, Place *from, Place *to)
+{
+    if (chat->marked == FALSE)
+        return FALSE;
+    *from = chat->mark_from;
+    *to = chat->mark_to;
+    if (i_find_place(chat, from) == FALSE || i_find_place(chat, to) == FALSE)
+        return FALSE;
+    if (from->message > to->message || (from->message == to->message && from->offset > to->offset))
+    {
+        const Place place = *from;
+
+        *from = *to;
+        *to = place;
+    }
+    return from->message != to->message || from->offset != to->offset ? TRUE : FALSE;
+}
+
 static void i_layout_rich(Chat *chat, const real32_t width)
 {
     App *app = chat->app;
@@ -2155,6 +2245,7 @@ static void i_layout_rich(Chat *chat, const real32_t width)
         real32_t text_height = 0;
 
         bubble->first = chat->run_count;
+        bubble->whole = FALSE;
         i_image_size(message, limit, bubble);
         bubble->text_top = padding * 0.75f;
         if (bubble->image == TRUE)
@@ -2176,6 +2267,8 @@ static void i_layout_rich(Chat *chat, const real32_t width)
             if (nspans > 0 || text_width > limit + 1)
                 i_layout_words(chat, message->text, spans, nspans, 0, limit, &text_width,
                                &text_height);
+            else
+                bubble->whole = TRUE;
         }
         bubble->count = chat->run_count - bubble->first;
         bubble->file = i_is_file(message);
@@ -2197,11 +2290,44 @@ static void i_layout_rich(Chat *chat, const real32_t width)
     chat->rich_height = y + 2;
     view_content_size(chat->rich, s2df(1, chat->rich_height), s2df(10, chat->line_height));
     view_get_size(chat->rich, &size);
-    view_scroll_y(chat->rich, chat->rich_height > size.height ? chat->rich_height - size.height : 0);
+    if (chat->marking == FALSE)
+        view_scroll_y(chat->rich, chat->rich_height > size.height ? chat->rich_height - size.height : 0);
     view_update(chat->rich);
 }
 
-static void i_draw_bubble(Chat *chat, DCtx *ctx, const Bubble *bubble, const CalMessage *message)
+static void i_draw_mark(const Chat *chat, DCtx *ctx, const Bubble *bubble, const char_t *text,
+                        const uint32_t from, const uint32_t to)
+{
+    const uint32_t size = (uint32_t)strlen(text);
+    const uint32_t last = bubble->first + bubble->count;
+    const real32_t text_x = bubble->x + CAL_BUBBLE_PADDING * i_scale;
+    const real32_t text_y = bubble->y + bubble->text_top;
+    uint32_t i;
+
+    for (i = bubble->first; i < last; i += 1)
+    {
+        const Run *run = &chat->runs[i];
+        const Font *font = chat->app->rich_fonts[run->style];
+        const uint32_t end = run->start + run->length;
+        real32_t left = run->x;
+        real32_t right = run->x + run->width;
+
+        if (end > size)
+            break;
+        if (from >= end || to <= run->start)
+            continue;
+        if (from > run->start)
+            left += i_measure(font, text + run->start, from - run->start);
+        if (to < end)
+            right = run->x + i_measure(font, text + run->start, to - run->start);
+        else if (i + 1 < last && run[1].y == run->y && to > run[1].start)
+            right = run[1].x;
+        draw_rect(ctx, ekFILL, text_x + left, text_y + run->y, right - left, chat->line_height);
+    }
+}
+
+static void i_draw_bubble(Chat *chat, DCtx *ctx, const Bubble *bubble, const CalMessage *message,
+                          const uint32_t from, const uint32_t to)
 {
     const App *app = chat->app;
     const real32_t padding = CAL_BUBBLE_PADDING * i_scale;
@@ -2214,12 +2340,19 @@ static void i_draw_bubble(Chat *chat, DCtx *ctx, const Bubble *bubble, const Cal
                                      : gui_alt_color(color_rgb(10, 90, 200), color_rgb(130, 190, 255));
     const color_t time = own == TRUE ? color_rgb(222, 234, 255)
                                      : gui_alt_color(color_rgb(95, 95, 100), color_rgb(180, 180, 186));
+    const color_t mark = own == TRUE ? color_rgb(4, 44, 112)
+                                     : gui_alt_color(color_rgb(160, 200, 255), color_rgb(40, 84, 160));
     const uint32_t size = (uint32_t)strlen(message->text);
     uint32_t i;
 
-    draw_fill_color(ctx, own == TRUE ? gui_alt_color(color_rgb(10, 100, 220), color_rgb(30, 96, 200))
+    draw_fill_color(ctx, from < to && bubble->count == 0 ? mark : own == TRUE ? gui_alt_color(color_rgb(10, 100, 220), color_rgb(30, 96, 200))
                                      : gui_alt_color(color_rgb(233, 233, 236), color_rgb(58, 58, 63)));
     draw_rndrect(ctx, ekFILL, bubble->x, bubble->y, bubble->width, bubble->height, 14 * i_scale);
+    if (from < to)
+    {
+        draw_fill_color(ctx, mark);
+        i_draw_mark(chat, ctx, bubble, message->text, from, to);
+    }
 
     if (bubble->image == TRUE)
     {
@@ -2243,14 +2376,14 @@ static void i_draw_bubble(Chat *chat, DCtx *ctx, const Bubble *bubble, const Cal
     draw_text_halign(ctx, ekLEFT);
     draw_text_trim(ctx, ekELLIPNONE);
     draw_text_color(ctx, color);
-    if (bubble->count == 0 && bubble->image == FALSE)
+    if (bubble->whole == TRUE)
     {
         draw_font(ctx, app->rich_fonts[0]);
         draw_text_width(ctx, i_text_limit(chat->rich_width));
         draw_text(ctx, message->text, text_x, text_y);
     }
     draw_text_width(ctx, -1);
-    for (i = bubble->first; i < bubble->first + bubble->count; i += 1)
+    for (i = bubble->first; bubble->whole == FALSE && i < bubble->first + bubble->count; i += 1)
     {
         const Run *run = &chat->runs[i];
         char_t word[CAL_MAX_WORD + 1];
@@ -2293,6 +2426,9 @@ static void i_OnRichDraw(Chat *chat, Event *e)
 {
     const EvDraw *p = event_params(e, EvDraw);
     const uint32_t index = i_chat_index(chat->app, chat);
+    Place from;
+    Place to;
+    bool_t marked;
     uint32_t i;
 
     draw_fill_color(p->ctx, i_page_color());
@@ -2302,6 +2438,7 @@ static void i_OnRichDraw(Chat *chat, Event *e)
     if (p->width > chat->rich_width + 1 || p->width < chat->rich_width - 1)
         chat->resize = TRUE;
     chat->shown_width = p->width;
+    marked = i_marked(chat, &from, &to);
     for (i = 0; i < chat->bubble_count; i += 1)
     {
         const Bubble *bubble = &chat->bubbles[i];
@@ -2312,8 +2449,18 @@ static void i_OnRichDraw(Chat *chat, Event *e)
         if (bubble->y > p->y + p->height)
             break;
         message = cal_backend_message(chat->app->backend, index, i);
-        if (message != NULL)
-            i_draw_bubble(chat, p->ctx, bubble, message);
+        if (message == NULL)
+            continue;
+        if (marked == TRUE && i >= from.message && i <= to.message)
+        {
+            i_need_runs(chat, i, message);
+            i_draw_bubble(chat, p->ctx, bubble, message, i == from.message ? from.offset : 0,
+                          i == to.message ? to.offset : UINT32_MAX);
+        }
+        else
+        {
+            i_draw_bubble(chat, p->ctx, bubble, message, 0, 0);
+        }
     }
 }
 
@@ -2381,6 +2528,94 @@ static void i_link_at(const Chat *chat, const uint32_t index, const real32_t x, 
     }
 }
 
+static uint32_t i_letter_at(const Font *font, const char_t *text, const uint32_t length,
+                            const real32_t x)
+{
+    real32_t before = 0;
+    uint32_t pos = 0;
+
+    while (pos < length)
+    {
+        uint32_t next = pos + 1;
+        real32_t after;
+
+        while (next < length && i_inside_letter(text[next]) == TRUE)
+            next += 1;
+        after = i_measure(font, text, next);
+        if (x < (before + after) / 2)
+            break;
+        before = after;
+        pos = next;
+    }
+    return pos;
+}
+
+static bool_t i_place_at(Chat *chat, const real32_t x, const real32_t y, Place *place)
+{
+    const CalMessage *message;
+    const Bubble *bubble;
+    const Run *last;
+    real32_t text_x;
+    real32_t text_y;
+    uint32_t index = 0;
+    uint32_t size;
+    uint32_t i;
+    bool_t found = FALSE;
+
+    while (index + 1 < chat->bubble_count && y >= chat->bubbles[index + 1].y)
+        index += 1;
+    message = index < chat->bubble_count
+                  ? cal_backend_message(chat->app->backend, chat->index, index) : NULL;
+    if (message == NULL)
+        return FALSE;
+    i_need_runs(chat, index, message);
+    bubble = &chat->bubbles[index];
+    size = (uint32_t)strlen(message->text);
+    place->message = index;
+    place->offset = 0;
+    place->text = message->text;
+    if (y < bubble->y)
+        return TRUE;
+    if (bubble->count == 0)
+    {
+        place->offset = y < bubble->y + bubble->height / 2 ? 0 : size;
+        return TRUE;
+    }
+    text_x = x - bubble->x - CAL_BUBBLE_PADDING * i_scale;
+    text_y = y - bubble->y - bubble->text_top;
+    last = &chat->runs[bubble->first + bubble->count - 1];
+    if (text_y >= last->y + chat->line_height)
+        place->offset = size;
+    if (text_y < 0 || text_y >= last->y + chat->line_height)
+        return TRUE;
+    for (i = bubble->first; i < bubble->first + bubble->count; i += 1)
+    {
+        const Run *run = &chat->runs[i];
+
+        if (run->y > text_y || run->start + run->length > size)
+            break;
+        if (text_y < run->y + chat->line_height && text_x < run->x)
+        {
+            if (found == FALSE)
+                place->offset = run->start;
+            break;
+        }
+        place->offset = run->start + run->length;
+        if (text_y < run->y + chat->line_height)
+        {
+            found = TRUE;
+            if (text_x < run->x + run->width)
+            {
+                place->offset = run->start + i_letter_at(chat->app->rich_fonts[run->style],
+                                                         message->text + run->start, run->length,
+                                                         text_x - run->x);
+                break;
+            }
+        }
+    }
+    return TRUE;
+}
+
 static void i_rich_hover(Chat *chat, const char_t *link)
 {
     if (strcmp(chat->hover_link, link) == 0)
@@ -2430,14 +2665,293 @@ static void i_copy_text(Chat *chat, const char_t *text)
     i_set_status(chat->app, "Copied.");
 }
 
+static char_t *i_text_between(const Chat *chat, const Place *from, const Place *to, const bool_t names,
+                              const bool_t dates)
+{
+    char_t *text;
+    size_t size = 1;
+    size_t length = 0;
+    uint32_t i;
+
+    for (i = from->message; i <= to->message; i += 1)
+    {
+        const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, i);
+
+        if (message != NULL)
+            size += strlen(message->text) + sizeof(message->sender) + sizeof(message->time) + 32;
+    }
+    text = (char_t *)malloc(size);
+    if (text == NULL)
+        return NULL;
+    for (i = from->message; i <= to->message; i += 1)
+    {
+        const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, i);
+        size_t start = i == from->message ? from->offset : 0;
+        size_t end;
+
+        if (message == NULL)
+            continue;
+        end = i == to->message ? to->offset : strlen(message->text);
+        if (names == TRUE)
+        {
+            const time_t when = (time_t)message->sent;
+            const struct tm *local = dates == TRUE && when > 0 ? localtime(&when) : NULL;
+            char_t day[16];
+
+            if (start == strlen(message->text) || end == 0)
+                continue;
+            day[0] = '\0';
+            if (local != NULL)
+                strftime(day, sizeof(day), "%Y-%m-%d ", local);
+            length += bstd_sprintf(text + length, (uint32_t)(size - length), "%s(%s%s) %s: ",
+                                   length > 0 ? "\n" : "", day, message->time,
+                                   message->own == TRUE ? "Me" : message->sender);
+        }
+        memcpy(text + length, message->text + start, end - start);
+        length += end - start;
+    }
+    text[length] = '\0';
+    return text;
+}
+
+static void i_copy_marked(Chat *chat)
+{
+    Place from;
+    Place to;
+    char_t *text;
+
+    if (i_marked(chat, &from, &to) == FALSE)
+        return;
+    text = i_text_between(chat, &from, &to, from.message != to.message ? TRUE : FALSE, FALSE);
+    if (text != NULL && text[0] != '\0')
+    {
+        i_copy_text(chat, text);
+        i_focus_input(chat->app, chat);
+    }
+    cal_text_free(&text);
+}
+
+static void i_OnCopyMarked(Chat *chat, Event *e)
+{
+    if (chat->app->rich == TRUE)
+        i_copy_marked(chat);
+    unref(e);
+}
+
+static void i_mark_all(Chat *chat)
+{
+    const uint32_t count = cal_backend_message_count(chat->app->backend, chat->index);
+    const CalMessage *first = cal_backend_message(chat->app->backend, chat->index, 0);
+    const CalMessage *last = count > 0
+                                 ? cal_backend_message(chat->app->backend, chat->index, count - 1) : NULL;
+
+    if (first == NULL || last == NULL)
+        return;
+    chat->mark_from.message = 0;
+    chat->mark_from.offset = 0;
+    chat->mark_from.text = first->text;
+    chat->mark_to.message = count - 1;
+    chat->mark_to.offset = (uint32_t)strlen(last->text);
+    chat->mark_to.text = last->text;
+    chat->marked = TRUE;
+    view_update(chat->rich);
+}
+
+static void i_OnMarkAll(Chat *chat, Event *e)
+{
+    if (chat->app->rich == TRUE)
+        i_mark_all(chat);
+    unref(e);
+}
+
+static void i_OnRichDown(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+
+    chat->mark_done = FALSE;
+    if (p->button != ekGUI_MOUSE_LEFT)
+        return;
+    chat->marking = FALSE;
+    if (chat->marked == TRUE)
+        view_update(chat->rich);
+    chat->marked = FALSE;
+    chat->mark_down = v2df(p->x, p->y);
+    chat->mark_ready = i_place_at(chat, p->x, p->y, &chat->mark_from);
+}
+
+static void i_OnRichDrag(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    const real32_t step = 2 * chat->line_height;
+    const real32_t dx = p->x - chat->mark_down.x;
+    const real32_t dy = p->y - chat->mark_down.y;
+    V2Df pos;
+    S2Df size;
+
+    chat->app->active_at = (uint64_t)time(NULL);
+    if (p->button != ekGUI_MOUSE_LEFT || chat->mark_ready == FALSE)
+        return;
+    if (chat->marking == FALSE && dx > -4 && dx < 4 && dy > -4 && dy < 4)
+        return;
+    chat->marking = TRUE;
+    if (i_place_at(chat, p->x, p->y, &chat->mark_to) == TRUE)
+        chat->marked = TRUE;
+    view_viewport(chat->rich, &pos, &size);
+    if (p->ly < 0 && pos.y > 0)
+    {
+        view_scroll_y(chat->rich, pos.y > step ? pos.y - step : 0);
+    }
+    else if (p->ly > size.height && pos.y + size.height < chat->rich_height)
+    {
+        const real32_t bottom = chat->rich_height - size.height;
+
+        view_scroll_y(chat->rich, pos.y + step < bottom ? pos.y + step : bottom);
+    }
+    view_update(chat->rich);
+}
+
+static void i_OnRichUp(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    Place from;
+    Place to;
+
+    if (p->button != ekGUI_MOUSE_LEFT)
+        return;
+    chat->mark_done = chat->marking;
+    chat->marking = FALSE;
+    chat->mark_ready = FALSE;
+    if (chat->mark_done == TRUE && i_marked(chat, &from, &to) == TRUE)
+        i_set_status(chat->app, CAL_COPY_HINT);
+}
+
 static void i_OnCopyMessage(Chat *chat, Event *e)
 {
-    const CalMessage *message = cal_backend_message(chat->app->backend, chat->index,
-                                                    chat->menu_message);
+    Place place = chat->menu_place;
 
-    if (message != NULL && chat->app->rich == TRUE)
-        i_copy_text(chat, message->text);
+    if (chat->app->rich == TRUE && i_find_place(chat, &place) == TRUE)
+        i_copy_text(chat, place.text);
     unref(e);
+}
+
+static bool_t i_marked_messages(const Chat *chat, Place *from, Place *to)
+{
+    if (i_marked(chat, from, to) == FALSE)
+        return FALSE;
+    if (from->message != to->message)
+    {
+        if (from->offset == strlen(from->text))
+            from->message += 1;
+        if (to->offset == 0)
+            to->message -= 1;
+    }
+    return from->message <= to->message ? TRUE : FALSE;
+}
+
+static void i_delete_messages(Chat *chat, const Place *from, const Place *to)
+{
+    App *app = chat->app;
+    Place first;
+    Place last;
+    const CalMessage *message = cal_backend_message(app->backend, chat->index, from->message);
+    const CalMessage *end = cal_backend_message(app->backend, chat->index, to->message);
+    uint32_t count = to->message - from->message + 1;
+    char_t text[320];
+
+    if (message == NULL || end == NULL)
+        return;
+    memset(&first, 0, sizeof(first));
+    first.message = from->message;
+    first.text = message->text;
+    last = first;
+    last.message = to->message;
+    last.text = end->text;
+    if (count == 1)
+        bstd_sprintf(text, sizeof(text), "%s", "Delete this message from Phirap?");
+    else
+        bstd_sprintf(text, sizeof(text), "Delete these %u messages from Phirap?", (unsigned)count);
+    bstd_sprintf(text + strlen(text), (uint32_t)(sizeof(text) - strlen(text)), "%s",
+                 "\n\nThis cannot be undone. The other person and your phone keep their copy.");
+    if (i_ask_delete(chat, text) == FALSE)
+        return;
+    if (i_find_place(chat, &first) == FALSE || i_find_place(chat, &last) == FALSE
+        || last.message < first.message || last.message - first.message + 1 != count)
+    {
+        i_set_status(app, "The chat has changed. Nothing was deleted.");
+        return;
+    }
+    count = last.message - first.message + 1;
+    chat->marked = FALSE;
+    if (cal_backend_delete_messages(app->backend, chat->index, first.message, count) == TRUE)
+        i_set_status(app, count == 1 ? "Message deleted." : "Messages deleted.");
+    else
+        i_set_status(app, "The change could not be saved.");
+    chat->marking = TRUE;
+    i_refresh_chat(chat);
+    chat->marking = FALSE;
+    view_update(app->list);
+}
+
+static void i_OnDeleteMessage(Chat *chat, Event *e)
+{
+    Place place = chat->menu_place;
+
+    if (chat->app->rich == TRUE && i_find_place(chat, &place) == TRUE)
+        i_delete_messages(chat, &place, &place);
+    unref(e);
+}
+
+static void i_OnRevokeMessage(Chat *chat, Event *e)
+{
+    App *app = chat->app;
+    Place place = chat->menu_place;
+    const char_t *problem;
+
+    unref(e);
+    if (app->rich == FALSE || i_find_place(chat, &place) == FALSE)
+        return;
+    problem = cal_backend_revoke_problem(app->backend, chat->index, place.message);
+    if (problem != NULL)
+    {
+        i_show_notice(chat, problem);
+        return;
+    }
+    if (i_ask_delete(chat, "Delete this message for everyone in this chat?\n\n"
+                           "It is removed here, on your phone and for the others. They may have read it "
+                           "already, and WhatsApp shows them that a message was deleted.") == FALSE)
+        return;
+    if (i_find_place(chat, &place) == TRUE
+        && cal_backend_revoke(app->backend, chat->index, place.message) == TRUE)
+        i_set_status(app, "Deleting the message for everyone...");
+    else
+        i_set_status(app, "The message could not be deleted for everyone.");
+}
+
+static void i_delete_marked(Chat *chat)
+{
+    Place from;
+    Place to;
+
+    if (chat->app->rich == TRUE && i_marked_messages(chat, &from, &to) == TRUE)
+        i_delete_messages(chat, &from, &to);
+}
+
+static void i_OnDeleteMarked(Chat *chat, Event *e)
+{
+    i_delete_marked(chat);
+    unref(e);
+}
+
+static void i_OnRichKey(Chat *chat, Event *e)
+{
+    const EvKey *p = event_params(e, EvKey);
+
+    if (p->modifiers == 0 && p->key == ekKEY_SUPR)
+        i_delete_marked(chat);
+    else if (p->modifiers == CAL_TAB_KEY && p->key == ekKEY_C)
+        i_copy_marked(chat);
+    else if (p->modifiers == CAL_TAB_KEY && p->key == ekKEY_A)
+        i_mark_all(chat);
 }
 
 static void i_OnCopyLink(Chat *chat, Event *e)
@@ -2558,7 +3072,14 @@ static void i_OnRichClick(Chat *chat, Event *e)
     const EvMouse *p = event_params(e, EvMouse);
     const uint32_t index = i_bubble_at(chat, p->x, p->y);
     char_t link[CAL_LINK_SIZE];
+    Place from;
+    Place to;
 
+    if (p->button == ekGUI_MOUSE_LEFT && chat->mark_done == TRUE)
+    {
+        chat->mark_done = FALSE;
+        return;
+    }
     i_link_at(chat, index, p->x, p->y, link);
     if (p->button == ekGUI_MOUSE_LEFT && link[0] != '\0')
     {
@@ -2578,18 +3099,42 @@ static void i_OnRichClick(Chat *chat, Event *e)
     {
         i_use_file(chat, index);
     }
-    else if (p->button == ekGUI_MOUSE_RIGHT && index != CAL_NO_ROW)
+    else if (p->button == ekGUI_MOUSE_RIGHT && chat->bubble_count > 0)
     {
-        MenuItem *item = menuitem_create();
+        MenuItem *item;
         R2Df frame = window_control_frame(chat->window, guicontrol(chat->rich));
+        bool_t own = FALSE;
 
         if (chat->menu != NULL)
             menu_destroy(&chat->menu);
         chat->menu = menu_create();
-        chat->menu_message = index;
+        memset(&chat->menu_place, 0, sizeof(chat->menu_place));
+        if (index != CAL_NO_ROW)
+        {
+            const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, index);
+
+            chat->menu_place.message = index;
+            chat->menu_place.text = message != NULL ? message->text : NULL;
+            own = message != NULL ? message->own : FALSE;
+        }
         bstd_sprintf(chat->menu_link, sizeof(chat->menu_link), "%s", link);
-        menuitem_text(item, "Copy Message");
-        menuitem_OnClick(item, listener(chat, i_OnCopyMessage, Chat));
+        if (i_marked(chat, &from, &to) == TRUE)
+        {
+            item = menuitem_create();
+            menuitem_text(item, "Copy Marked Text");
+            menuitem_OnClick(item, listener(chat, i_OnCopyMarked, Chat));
+            menu_add_item(chat->menu, item);
+        }
+        if (index != CAL_NO_ROW)
+        {
+            item = menuitem_create();
+            menuitem_text(item, "Copy Message");
+            menuitem_OnClick(item, listener(chat, i_OnCopyMessage, Chat));
+            menu_add_item(chat->menu, item);
+        }
+        item = menuitem_create();
+        menuitem_text(item, "Mark Whole Chat");
+        menuitem_OnClick(item, listener(chat, i_OnMarkAll, Chat));
         menu_add_item(chat->menu, item);
         if (link[0] != '\0')
         {
@@ -2600,6 +3145,28 @@ static void i_OnRichClick(Chat *chat, Event *e)
             item = menuitem_create();
             menuitem_text(item, "Copy Link");
             menuitem_OnClick(item, listener(chat, i_OnCopyLink, Chat));
+            menu_add_item(chat->menu, item);
+        }
+        menu_add_item(chat->menu, menuitem_separator());
+        if (index != CAL_NO_ROW)
+        {
+            item = menuitem_create();
+            menuitem_text(item, "Delete Message...");
+            menuitem_OnClick(item, listener(chat, i_OnDeleteMessage, Chat));
+            menu_add_item(chat->menu, item);
+            if (own == TRUE && cal_backend_can_send_photo(chat->app->backend, chat->index) == TRUE)
+            {
+                item = menuitem_create();
+                menuitem_text(item, "Delete for Everyone...");
+                menuitem_OnClick(item, listener(chat, i_OnRevokeMessage, Chat));
+                menu_add_item(chat->menu, item);
+            }
+        }
+        if (i_marked_messages(chat, &from, &to) == TRUE && (from.message != to.message || index == CAL_NO_ROW))
+        {
+            item = menuitem_create();
+            menuitem_text(item, "Delete Marked Messages...");
+            menuitem_OnClick(item, listener(chat, i_OnDeleteMarked, Chat));
             menu_add_item(chat->menu, item);
         }
         menu_launch(chat->menu, chat->window, v2df(frame.pos.x + p->lx, frame.pos.y + p->ly));
@@ -2660,6 +3227,7 @@ static void i_write_chats(App *app)
         if (chat == NULL)
             continue;
         i_rich_hover(chat, "");
+        chat->marked = FALSE;
         textview_clear(chat->text);
         chat->rendered = 0;
         if (chat->tabbed == FALSE || app->tab_chat == chat)
@@ -3124,6 +3692,50 @@ static void i_show_notice(Chat *chat, const char_t *text)
     i_set_status(chat->app, text);
 }
 
+static void i_OnDeleteYes(Window *window, Event *e)
+{
+    window_stop_modal(window, CAL_DELETE_YES);
+    unref(e);
+}
+
+static bool_t i_ask_delete(Chat *chat, const char_t *text)
+{
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(1, 2);
+    Layout *buttons = layout_create(2, 1);
+    Panel *panel = panel_create();
+    Label *label = i_new_label();
+    Button *yes = i_new_button();
+    Button *cancel = i_new_button();
+    uint32_t answer;
+
+    window_title(window, "Delete");
+    label_multiline(label, TRUE);
+    label_width(label, 360 * i_scale);
+    label_text(label, text);
+    button_text(yes, "Delete");
+    button_text(cancel, "Cancel");
+    button_width(yes, 100 * i_scale);
+    button_width(cancel, 100 * i_scale);
+    button_OnClick(yes, listener(window, i_OnDeleteYes, Window));
+    button_OnClick(cancel, listener(window, i_OnNoticeClose, Window));
+    layout_label(layout, label, 0, 0);
+    layout_button(buttons, yes, 0, 0);
+    layout_button(buttons, cancel, 1, 0);
+    layout_hmargin(buttons, 0, 8);
+    layout_layout(layout, buttons, 0, 1);
+    layout_halign(layout, 0, 1, ekRIGHT);
+    layout_vmargin(layout, 0, 14);
+    layout_margin(layout, 16);
+    panel_layout(panel, layout);
+    window_panel(window, panel);
+    window_defbutton(window, cancel);
+    window_focus(window, guicontrol(cancel));
+    answer = window_modal(window, chat->window);
+    window_destroy(&window);
+    return answer == CAL_DELETE_YES ? TRUE : FALSE;
+}
+
 static char_t *i_usable_photo(const char_t *path)
 {
     Buffer *buffer = NULL;
@@ -3303,11 +3915,61 @@ static void i_OnDrop(void *data, const char *path)
     gui_OnIdle(listener(chat->app, i_OnDropIdle, App));
 }
 
+static char_t *i_trimmed(const char_t *text)
+{
+    const char_t *start = text != NULL ? text : "";
+    char_t *copy;
+    size_t length;
+
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')
+        start += 1;
+    copy = cal_text_copy(start);
+    if (copy == NULL)
+        return NULL;
+    length = strlen(copy);
+    while (length > 0 && strchr(" \t\r\n", copy[length - 1]) != NULL)
+        length -= 1;
+    copy[length] = '\0';
+    return copy;
+}
+
+static void i_OnTidyInput(App *app, Event *e)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        Chat *chat = app->chats[i];
+        const char_t *current;
+        char_t *text;
+
+        if (chat == NULL || chat->tidy == FALSE)
+            continue;
+        chat->tidy = FALSE;
+        current = edit_get_text(chat->input);
+        text = i_trimmed(current);
+        if (text != NULL && current != NULL && strcmp(text, current) != 0)
+        {
+            edit_text(chat->input, text);
+            edit_select(chat->input, -1, -1);
+        }
+        cal_text_free(&text);
+    }
+    unref(e);
+}
+
 static void i_OnChatSend(Chat *chat, Event *e)
 {
-    const char_t *text = edit_get_text(chat->input);
+    char_t *text;
     uint32_t index = i_chat_index(chat->app, chat);
 
+    if (cal_keys_shift_enter() != 0)
+    {
+        unref(e);
+        return;
+    }
+    chat->tidy = TRUE;
+    gui_OnIdle(listener(chat->app, i_OnTidyInput, App));
     if (index >= PHIRAP_MAX_BUDDIES)
     {
         i_set_status(chat->app, "That buddy is no longer available.");
@@ -3315,6 +3977,7 @@ static void i_OnChatSend(Chat *chat, Event *e)
         return;
     }
 
+    text = i_trimmed(edit_get_text(chat->input));
     if (text != NULL && text[0] != '\0')
     {
         if (cal_backend_send(chat->app->backend, index, text) == TRUE)
@@ -3337,6 +4000,7 @@ static void i_OnChatSend(Chat *chat, Event *e)
         }
     }
 
+    cal_text_free(&text);
     i_focus_input(chat->app, chat);
     unref(e);
 }
@@ -3740,7 +4404,9 @@ static void i_create_tab_window(App *app)
     view_OnClick(app->tab_bar, listener(app, i_OnTabClick, App));
     layout_view(app->tab_pages, app->tab_bar, 0, 0);
     layout_tabstop(app->tab_pages, 0, 0, FALSE);
-    panel_layout(panel, i_layout_with_log(app, app->tab_window, app->tab_pages, CAL_CHAT_WIDTH));
+    panel_layout(panel, i_layout_with_log(app, app->tab_window,
+                                          i_layout_with_bar(&app->tab_menu, app, NULL, app->tab_pages),
+                                          CAL_CHAT_WIDTH));
     window_panel(app->tab_window, panel);
     window_origin(app->tab_window, i_chat_origin(app));
     window_OnClose(app->tab_window, listener(app, i_OnTabsClose, App));
@@ -3842,14 +4508,18 @@ static void i_open_chat(App *app, const uint32_t index)
     view_OnMove(chat->rich, listener(chat, i_OnRichMove, Chat));
     view_OnExit(chat->rich, listener(chat, i_OnRichExit, Chat));
     view_OnClick(chat->rich, listener(chat, i_OnRichClick, Chat));
+    view_OnDown(chat->rich, listener(chat, i_OnRichDown, Chat));
+    view_OnDrag(chat->rich, listener(chat, i_OnRichDrag, Chat));
+    view_OnUp(chat->rich, listener(chat, i_OnRichUp, Chat));
+    view_OnKeyDown(chat->rich, listener(chat, i_OnRichKey, Chat));
     font = i_large_font();
     textview_fsize(chat->text, i_large_size());
     textview_editable(chat->text, FALSE);
     textview_wrap(chat->text, TRUE);
     edit_font(chat->input, font);
+    edit_height(chat->input, font_height(font) * CAL_INPUT_LINES + 14);
     button_font(emotion, font);
     font_destroy(&font);
-    edit_height(chat->input, 110 * i_scale);
     edit_phtext(chat->input, "Type a message");
     button_text(emotion, "🙂 Emotions");
     button_width(emotion, 150 * i_scale);
@@ -3930,7 +4600,9 @@ static void i_open_chat(App *app, const uint32_t index)
         return;
     }
 
-    panel_layout(panel, i_layout_with_log(app, chat->window, layout, CAL_CHAT_WIDTH));
+    panel_layout(panel, i_layout_with_log(app, chat->window,
+                                          i_layout_with_bar(&chat->bar, app, chat, layout),
+                                          CAL_CHAT_WIDTH));
     window_panel(chat->window, panel);
     window_defbutton(chat->window, send);
     if (photos == TRUE)
@@ -3975,28 +4647,32 @@ static void i_OnListKey(App *app, Event *e)
 
     if (app->nrows == 0)
         return;
-    switch (p->key)
+    if (p->key == ekKEY_RETURN || p->key == ekKEY_NUMRET)
     {
-    case ekKEY_UP:
-        row = row == CAL_NO_ROW || row == 0 ? 0 : row - 1;
-        break;
-    case ekKEY_DOWN:
-        row = row == CAL_NO_ROW ? 0 : row + 1;
-        if (row >= app->nrows)
-            row = app->nrows - 1;
-        break;
-    case ekKEY_HOME:
-        row = 0;
-        break;
-    case ekKEY_END:
-        row = app->nrows - 1;
-        break;
-    case ekKEY_RETURN:
-    case ekKEY_NUMRET:
         if (row < app->nrows)
             i_open_chat(app, app->rows[row]);
         return;
-    default:
+    }
+    if (p->key == ekKEY_UP)
+    {
+        row = row == CAL_NO_ROW || row == 0 ? 0 : row - 1;
+    }
+    else if (p->key == ekKEY_DOWN)
+    {
+        row = row == CAL_NO_ROW ? 0 : row + 1;
+        if (row >= app->nrows)
+            row = app->nrows - 1;
+    }
+    else if (p->key == ekKEY_HOME)
+    {
+        row = 0;
+    }
+    else if (p->key == ekKEY_END)
+    {
+        row = app->nrows - 1;
+    }
+    else
+    {
         return;
     }
 
@@ -6250,6 +6926,315 @@ static void i_OnShowOffline(App *app, Event *e)
     app->selected = CAL_NO_ROW;
     i_refresh_table(app);
     unref(e);
+}
+
+static bool_t i_chat_open(const App *app, const Chat *chat)
+{
+    uint32_t i;
+
+    for (i = 0; chat != NULL && i < CAL_MAX_CHATS; i += 1)
+    {
+        if (app->chats[i] == chat)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void i_file_title(char_t *name)
+{
+    for (; *name != '\0'; name += 1)
+    {
+        if ((unsigned char)*name < ' ' || strchr("/\\:*?\"<>|", *name) != NULL)
+            *name = '-';
+    }
+}
+
+static void i_OnBarSave(Chat *chat, Event *e)
+{
+    static const char_t *types[] = {"txt"};
+    App *app = chat->app;
+    const uint32_t index = i_chat_index(app, chat);
+    const uint32_t count = cal_backend_message_count(app->backend, index);
+    const CalMessage *last = count > 0 ? cal_backend_message(app->backend, index, count - 1) : NULL;
+    const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
+    const time_t now = time(NULL);
+    const struct tm *local = localtime(&now);
+    const char_t *path;
+    char_t name[160];
+    char_t title[256];
+    char_t day[32];
+    char_t *text;
+    char_t *all = NULL;
+    Place from;
+    Place to;
+
+    unref(e);
+    if (last == NULL || buddy == NULL)
+    {
+        i_set_status(app, "This conversation is empty.");
+        return;
+    }
+    memset(&from, 0, sizeof(from));
+    memset(&to, 0, sizeof(to));
+    to.message = count - 1;
+    to.offset = (uint32_t)strlen(last->text);
+    text = i_text_between(chat, &from, &to, TRUE, TRUE);
+    i_chat_title(app, chat, title, sizeof(title));
+    day[0] = '\0';
+    if (local != NULL)
+        strftime(day, sizeof(day), "%Y-%m-%d %H:%M", local);
+    if (text != NULL)
+        all = cal_text_format("%s\nSaved with Phirap, %s\n\n%s\n", title, day, text);
+    cal_text_free(&text);
+    bstd_sprintf(name, sizeof(name), "%s.txt", buddy->name[0] != '\0' ? buddy->name : buddy->handle);
+    i_file_title(name);
+    path = all != NULL ? comwin_save_file(chat->window, "Save conversation", types, 1, NULL, name) : NULL;
+    if (path != NULL)
+        i_set_status(app, hfile_from_data(path, (const byte_t *)all, (uint32_t)strlen(all), NULL) == TRUE
+                              ? "Conversation saved." : "The conversation could not be saved.");
+    cal_text_free(&all);
+}
+
+static void i_OnBarClear(Chat *chat, Event *e)
+{
+    App *app = chat->app;
+    uint32_t count = cal_backend_message_count(app->backend, chat->index);
+
+    unref(e);
+    if (count == 0)
+    {
+        i_set_status(app, "This conversation is empty.");
+        return;
+    }
+    if (i_ask_delete(chat, "Delete the whole conversation from Phirap?\n\n"
+                           "This cannot be undone. The other person and your phone keep their copy. "
+                           "The contact stays in the list.") == FALSE
+        || i_chat_open(app, chat) == FALSE)
+        return;
+    count = cal_backend_message_count(app->backend, i_chat_index(app, chat));
+    chat->marked = FALSE;
+    i_set_status(app, cal_backend_delete_messages(app->backend, i_chat_index(app, chat), 0, count) == TRUE
+                          ? "Conversation deleted." : "The change could not be saved.");
+    i_refresh_chat(chat);
+    view_update(app->list);
+}
+
+static void i_OnBarClose(Chat *chat, Event *e)
+{
+    i_close_tab_later(chat->app, chat);
+    unref(e);
+}
+
+static void i_OnBarCopy(Chat *chat, Event *e)
+{
+    Place from;
+    Place to;
+
+    if (chat->app->rich == FALSE)
+        textview_copy(chat->text);
+    else if (i_marked(chat, &from, &to) == TRUE)
+        i_copy_marked(chat);
+    else
+        i_set_status(chat->app, "Mark some text with the mouse first.");
+    unref(e);
+}
+
+static void i_OnBarPaste(Chat *chat, Event *e)
+{
+    edit_paste(chat->input);
+    unref(e);
+}
+
+static void i_OnBarMarkAll(Chat *chat, Event *e)
+{
+    if (chat->app->rich == TRUE)
+        i_mark_all(chat);
+    else
+        textview_select(chat->text, 0, -1);
+    unref(e);
+}
+
+static void i_OnBarBubbles(App *app, Event *e)
+{
+    app->rich = app->rich == TRUE ? FALSE : TRUE;
+    i_write_chats(app);
+    if (cal_settings_set_rich(app->rich) == FALSE)
+        i_set_status(app, "Could not save the settings.");
+    unref(e);
+}
+
+static void i_OnBarSettings(App *app, Event *e)
+{
+    gui_OnIdle(listener(app, i_OnSettings, App));
+    unref(e);
+}
+
+static MenuItem *i_bar_item(Menu *menu, const char_t *text, Listener *function)
+{
+    MenuItem *item = menuitem_create();
+
+    menuitem_text(item, text);
+    menuitem_OnClick(item, function);
+    menu_add_item(menu, item);
+    return item;
+}
+
+static void i_bar_fill(Chat *chat, const uint32_t menu)
+{
+    App *app = chat->app;
+    MenuItem *item;
+    Place from;
+    Place to;
+
+    if (menu == 0)
+    {
+        if (cal_backend_can_send_photo(app->backend, i_chat_index(app, chat)) == TRUE)
+            i_bar_item(chat->menu, "Send File...", listener(chat, i_OnChatPhoto, Chat));
+        i_bar_item(chat->menu, "Insert Emotion...", listener(chat, i_OnChatEmotion, Chat));
+        menu_add_item(chat->menu, menuitem_separator());
+        i_bar_item(chat->menu, "Save Conversation As...", listener(chat, i_OnBarSave, Chat));
+        i_bar_item(chat->menu, "Delete Conversation...", listener(chat, i_OnBarClear, Chat));
+        menu_add_item(chat->menu, menuitem_separator());
+        i_bar_item(chat->menu, "Close", listener(chat, i_OnBarClose, Chat));
+    }
+    else if (menu == 1)
+    {
+        i_bar_item(chat->menu, "Copy", listener(chat, i_OnBarCopy, Chat));
+        i_bar_item(chat->menu, "Paste", listener(chat, i_OnBarPaste, Chat));
+        menu_add_item(chat->menu, menuitem_separator());
+        i_bar_item(chat->menu, "Mark Whole Chat", listener(chat, i_OnBarMarkAll, Chat));
+        if (app->rich == TRUE)
+        {
+            item = i_bar_item(chat->menu, "Delete Marked Messages...",
+                              listener(chat, i_OnDeleteMarked, Chat));
+            menuitem_enabled(item, i_marked_messages(chat, &from, &to));
+        }
+    }
+    else
+    {
+        item = i_bar_item(chat->menu, "Show Messages in Bubbles", listener(app, i_OnBarBubbles, App));
+        menuitem_state(item, app->rich == TRUE ? ekGUI_ON : ekGUI_OFF);
+        item = i_bar_item(chat->menu, "Show Log", listener(app, i_OnShowLogItem, App));
+        menuitem_state(item, app->show_log == TRUE ? ekGUI_ON : ekGUI_OFF);
+        menu_add_item(chat->menu, menuitem_separator());
+        i_bar_item(chat->menu, "Settings...", listener(app, i_OnBarSettings, App));
+    }
+}
+
+static real32_t i_bar_place(const App *app, const uint32_t menu, real32_t *width)
+{
+    static const real32_t padding = 10;
+    real32_t x = 2;
+    uint32_t i;
+
+    for (i = 0;; i += 1)
+    {
+        const char_t *name = i_BAR_MENUS[i];
+
+        *width = i_measure(app->list_font, name, (uint32_t)strlen(name)) + 2 * padding * i_scale;
+        if (i == menu)
+            return x;
+        x += *width;
+    }
+}
+
+static uint32_t i_bar_at(const App *app, const real32_t x)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_BAR_MENUS; i += 1)
+    {
+        real32_t width;
+        const real32_t left = i_bar_place(app, i, &width);
+
+        if (x >= left && x < left + width)
+            return i;
+    }
+    return CAL_NO_ROW;
+}
+
+static void i_OnBarDraw(ChatBar *bar, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    uint32_t i;
+
+    draw_font(p->ctx, bar->app->list_font);
+    draw_text_align(p->ctx, ekCENTER, ekCENTER);
+    draw_text_color(p->ctx, gui_label_color());
+    for (i = 0; i < CAL_BAR_MENUS; i += 1)
+    {
+        real32_t width;
+        const real32_t x = i_bar_place(bar->app, i, &width);
+
+        if (i == bar->hover)
+        {
+            draw_fill_color(p->ctx, color_rgba(70, 130, 220, 90));
+            draw_rndrect(p->ctx, ekFILL, x, 2, width, p->height - 4, 4 * i_scale);
+        }
+        draw_text(p->ctx, i_BAR_MENUS[i], x + width / 2, p->height / 2);
+    }
+}
+
+static void i_bar_hover(ChatBar *bar, const uint32_t menu)
+{
+    if (bar->hover == menu)
+        return;
+    bar->hover = menu;
+    view_update(bar->view);
+}
+
+static void i_OnBarMove(ChatBar *bar, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+
+    i_bar_hover(bar, i_bar_at(bar->app, p->x));
+}
+
+static void i_OnBarExit(ChatBar *bar, Event *e)
+{
+    i_bar_hover(bar, CAL_NO_ROW);
+    unref(e);
+}
+
+static void i_OnBarClick(ChatBar *bar, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    const uint32_t menu = i_bar_at(bar->app, p->x);
+    Chat *chat = bar->chat != NULL ? bar->chat : bar->app->tab_chat;
+    real32_t width;
+    R2Df frame;
+
+    if (menu == CAL_NO_ROW || chat == NULL || i_chat_index(bar->app, chat) >= PHIRAP_MAX_BUDDIES)
+        return;
+    window_focus(chat->window, guicontrol(chat->input));
+    if (chat->menu != NULL)
+        menu_destroy(&chat->menu);
+    chat->menu = menu_create();
+    i_bar_fill(chat, menu);
+    frame = window_control_frame(chat->window, guicontrol(bar->view));
+    menu_launch(chat->menu, chat->window, v2df(frame.pos.x + i_bar_place(bar->app, menu, &width),
+                                               frame.pos.y + frame.size.height));
+}
+
+static Layout *i_layout_with_bar(ChatBar *bar, App *app, Chat *chat, Layout *content)
+{
+    Layout *layout = layout_create(1, 2);
+
+    bar->app = app;
+    bar->chat = chat;
+    bar->hover = CAL_NO_ROW;
+    bar->view = view_create();
+    view_size(bar->view, s2df(CAL_CHAT_WIDTH * i_scale, CAL_BAR_HEIGHT * i_scale));
+    view_OnDraw(bar->view, listener(bar, i_OnBarDraw, ChatBar));
+    view_OnMove(bar->view, listener(bar, i_OnBarMove, ChatBar));
+    view_OnExit(bar->view, listener(bar, i_OnBarExit, ChatBar));
+    view_OnClick(bar->view, listener(bar, i_OnBarClick, ChatBar));
+    layout_view(layout, bar->view, 0, 0);
+    layout_layout(layout, content, 0, 1);
+    layout_tabstop(layout, 0, 0, FALSE);
+    layout_hexpand(layout, 0);
+    layout_vexpand(layout, 1);
+    return layout;
 }
 
 static void i_OnAboutClose(About *about, Event *e)

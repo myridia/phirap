@@ -28,47 +28,50 @@ jobs:
   build:
     if: github.repository_owner == 'myridia'
     runs-on: windows-latest
+    env:
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}\\vcpkg-cache,readwrite"
+      VCPKG_OVERLAY_TRIPLETS: "${{ github.workspace }}\\cmake\\triplets"
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Nappgui
         run: |
-          git clone --depth 1 https://github.com/frang75/nappgui_src.git
-          cd nappgui_src
+          git clone --depth 1 https://github.com/frang75/nappgui_src.git ../nappgui_src
+          cd ../nappgui_src
           cmake -S . -B build -DNAPPGUI_DEMO=NO
           cmake --build build --config Release -j 4
           cmake --install build --config Release --prefix C:/nappgui
 
+      - name: Library cache
+        uses: actions/cache/restore@v6
+        with:
+          path: vcpkg-cache
+          key: vcpkg-windows-${{ github.run_id }}
+          restore-keys: vcpkg-windows-
+
       - name: Dependencies
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install tdlib:x64-windows
+          New-Item -ItemType Directory -Force -Path vcpkg-cache | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl expat libwebp tdlib --triplet x64-windows-release --host-triplet x64-windows-release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Save the library cache
+        uses: actions/cache/save@v6
+        with:
+          path: vcpkg-cache
+          key: vcpkg-windows-${{ github.run_id }}
 
       - name: Clean
         shell: bash
         run: rm -rf build dist
 
-      - name: libstrophe
-        shell: pwsh
-        run: |
-          $deps = Join-Path $pwd "vendor\windows-deps"
-          New-Item -ItemType Directory -Force -Path $deps | Out-Null
-          $packages = @(
-            @("libstrophe", "xpv0.9.1.7", "libstrophe-xpv0.9.1.7-vc143-Windows-amd64-xpro.tar.xz"),
-            @("libexpat", "xpv2.2.5.5", "libexpat-xpv2.2.5.5-vc143-Windows-amd64-xpro.tar.xz"),
-            @("openssl", "xpv1.1.1l.6", "openssl-xpv1.1.1l.6-vc143-Windows-amd64-xpro.tar.xz")
-          )
-          foreach ($package in $packages) {
-            $repo = $package[0]
-            $tag = $package[1]
-            $file = $package[2]
-            $url = "https://github.com/externpro/$repo/releases/download/$tag/$file"
-            $archive = Join-Path $deps $file
-            Invoke-WebRequest -Uri $url -OutFile $archive
-            tar -xJf $archive -C $deps --strip-components=1
-            Remove-Item $archive
-          }
+      - name: Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: whatsapp/go.mod
+          cache-dependency-path: whatsapp/go.sum
 
       - name: Telegram app config
         shell: bash
@@ -86,12 +89,20 @@ jobs:
         shell: pwsh
         run: |
           $toolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT 'scripts/buildsystems/vcpkg.cmake'
-          $vcpkgPrefix = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed\x64-windows'
-          $deps = Join-Path $pwd "vendor\windows-deps"
-          cmake -S . -B build -DCMAKE_INSTALL_PREFIX=C:/nappgui -Dnappgui_DIR=C:/nappgui/cmake "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows "-DCMAKE_PREFIX_PATH=$deps;$vcpkgPrefix"
+          cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows-release -DVCPKG_HOST_TRIPLET=x64-windows-release -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           cmake --build build --config Release
-          Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\*.dll" | Where-Object { $_.Name -match '^(tdjson|libcrypto|libssl|zlib1)' } | Copy-Item -Destination "build\Release\bin"
-          dir build/Release/bin
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Package
+        shell: pwsh
+        run: ./tools/package_windows.ps1
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: phirap-windows
+          path: dist/*.zip
 
       - name: Resolve release tag
         id: release
@@ -116,17 +127,7 @@ jobs:
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: 'build/Release/bin/phirap.exe'
-          tag: ${{ steps.release.outputs.tag }}
-          overwrite: true
-          file_glob: true
-
-      - name: Release runtime
-        if: steps.release.outputs.publish == 'true'
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: 'build/Release/bin/*.dll'
+          file: 'dist/*.zip'
           tag: ${{ steps.release.outputs.tag }}
           overwrite: true
           file_glob: true

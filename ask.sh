@@ -103,32 +103,7 @@ i_launch_app() {
 }
 
 i_build_app() {
-  cd "$ROOT" || return 1
-  rm -rf build dist
-
-  case "$(uname)" in
-    Darwin) NAPPGUI_PREFIX="${NAPPGUI_DIR:-/usr/local/nappgui}" ;;
-    MINGW*|MSYS*|CYGWIN*) NAPPGUI_PREFIX="${NAPPGUI_DIR:-C:/nappgui}" ;;
-    *) NAPPGUI_PREFIX="${NAPPGUI_DIR:-/usr/local/nappgui}" ;;
-  esac
-
-  if [ "$(uname)" = "Darwin" ]; then
-    OPENSSL_ARG=""
-    if command -v brew >/dev/null 2>&1; then
-      OPENSSL_ROOT=$(brew --prefix openssl@3 2>/dev/null || true)
-      if [ -n "$OPENSSL_ROOT" ]; then
-        OPENSSL_ARG="-DOPENSSL_ROOT_DIR=$OPENSSL_ROOT"
-      fi
-    fi
-
-    cmake -G Xcode -S . -B build -DCMAKE_INSTALL_PREFIX="$NAPPGUI_PREFIX" -Dnappgui_DIR="$NAPPGUI_PREFIX/cmake" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DDEPLOYMENT_TARGET_OSX=14.0 $OPENSSL_ARG || return 1
-    cmake --build build --config Release || return 1
-  else
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$NAPPGUI_PREFIX" -Dnappgui_DIR="$NAPPGUI_PREFIX/cmake" || return 1
-    cmake --build build || return 1
-  fi
-
-  i_launch_app
+  sh "$ROOT/build.sh"
 }
 
 i_clean_build() {
@@ -162,23 +137,8 @@ i_install_libstrophe() {
       fi
       ;;
     MINGW*|MSYS*|CYGWIN*)
-      DEPS_DIR="$ROOT/vendor/windows-deps"
-      mkdir -p "$DEPS_DIR" || return 1
-      for spec in \
-        "libstrophe xpv0.9.1.7 libstrophe-xpv0.9.1.7-vc143-Windows-amd64-xpro.tar.xz" \
-        "libexpat xpv2.2.5.5 libexpat-xpv2.2.5.5-vc143-Windows-amd64-xpro.tar.xz" \
-        "openssl xpv1.1.1l.6 openssl-xpv1.1.1l.6-vc143-Windows-amd64-xpro.tar.xz"
-      do
-        set -- $spec
-        repo="$1"
-        tag="$2"
-        file="$3"
-        printf "  Downloading %s\n" "$file"
-        curl -fL -o "$DEPS_DIR/$file" "https://github.com/externpro/$repo/releases/download/$tag/$file" || return 1
-        tar -xJf "$DEPS_DIR/$file" -C "$DEPS_DIR" --strip-components=1 || return 1
-        rm -f "$DEPS_DIR/$file"
-      done
-      printf "  libstrophe installed to %s\n" "$DEPS_DIR"
+      vcpkg install openssl:x64-windows expat:x64-windows || return 1
+      printf "  libstrophe itself is downloaded and compiled by the build (cmake/libstrophe.cmake).\n"
       ;;
     *)
       printf "Install libstrophe, OpenSSL, Expat, zlib and pkg-config manually.\n"
@@ -200,7 +160,7 @@ i_install_all() {
 
   case "$(uname -s)" in
     Darwin)
-      brew install cmake git pkg-config openssl@3 expat libstrophe curl cjson tdlib
+      brew install cmake git pkg-config openssl@3 expat libstrophe curl cjson tdlib webp go
       run_task 2 install_nappgui_macos.sh
       ;;
     Linux)
@@ -214,7 +174,7 @@ i_install_all() {
       fi
       ;;
     MINGW*|MSYS*|CYGWIN*)
-      vcpkg install openssl:x64-windows expat:x64-windows zlib:x64-windows curl:x64-windows cjson:x64-windows tdlib:x64-windows
+      vcpkg install openssl:x64-windows expat:x64-windows zlib:x64-windows curl:x64-windows cjson:x64-windows libwebp:x64-windows tdlib:x64-windows
       i_install_libstrophe || return 1
       run_task 1 install_nappgui_windows.sh
       ;;

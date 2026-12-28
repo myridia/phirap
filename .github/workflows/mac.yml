@@ -30,7 +30,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Dependencies
-        run: brew install openssl@3
+        run: brew install pkgconf openssl@3 expat libstrophe tdlib webp dylibbundler
 
       - name: Nappgui
         run: |
@@ -42,11 +42,17 @@ jobs:
           sudo cmake --install build --config Release --prefix /usr/local/nappgui
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Clean
         shell: bash
         run: rm -rf build dist
+
+      - name: Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: whatsapp/go.mod
+          cache-dependency-path: whatsapp/go.sum
 
       - name: Telegram app config
         shell: bash
@@ -62,12 +68,17 @@ jobs:
 
       - name: Build
         run: |
-          cmake -G Xcode -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local/nappgui -Dnappgui_DIR=/usr/local/nappgui/cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DDEPLOYMENT_TARGET_OSX=14.0 -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          cmake -G Xcode -S . -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
           cmake --build build --config Release
-          ls build/Release/bin/
-          ls build/Release/bin/phirap.app
-          cd build/Release/bin/
-          hdiutil create -volname "phirap" -srcfolder "phirap.app" -ov -format UDZO "phirap-arm64.dmg"
+
+      - name: Package
+        run: sh tools/package_macos.sh
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: phirap-macos
+          path: dist/*.dmg
 
       - name: Resolve release tag
         id: release
@@ -92,7 +103,7 @@ jobs:
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: 'build/Release/bin/phirap-arm64.dmg'
+          file: 'dist/*.dmg'
           tag: ${{ steps.release.outputs.tag }}
           overwrite: true
           file_glob: true

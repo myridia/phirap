@@ -37,6 +37,7 @@
 #define CAL_MAX_MOVED_FILES 64
 #define CAL_DROP_MESSAGES 128
 #define CAL_MAX_FILE_NAME 256
+#define CAL_REVOKE_SECONDS 172800
 
 typedef struct _account_store_t
 {
@@ -106,6 +107,7 @@ static void i_free_message(CalMessage *message)
     cal_text_free(&message->image);
     cal_text_free(&message->file);
     cal_text_free(&message->remote);
+    cal_text_free(&message->server);
 }
 
 static void i_free_messages(CalBuddy *buddy)
@@ -121,16 +123,16 @@ static void i_free_messages(CalBuddy *buddy)
     buddy->message_size = 0;
 }
 
-static void i_drop_old_messages(CalBuddy *buddy)
+static void i_drop_messages(CalBuddy *buddy, const uint32_t first, const uint32_t count)
 {
-    uint32_t left = buddy->message_count - CAL_DROP_MESSAGES;
+    const uint32_t left = buddy->message_count - first - count;
     uint32_t i;
 
-    for (i = 0; i < CAL_DROP_MESSAGES; i += 1)
+    for (i = first; i < first + count; i += 1)
         i_free_message(&buddy->messages[i]);
-    memmove(buddy->messages, buddy->messages + CAL_DROP_MESSAGES, left * sizeof(CalMessage));
-    memset(buddy->messages + left, 0, CAL_DROP_MESSAGES * sizeof(CalMessage));
-    buddy->message_count = left;
+    memmove(buddy->messages + first, buddy->messages + first + count, left * sizeof(CalMessage));
+    memset(buddy->messages + first + left, 0, count * sizeof(CalMessage));
+    buddy->message_count = first + left;
 }
 
 static CalMessage *i_new_message(CalBuddy *buddy)
@@ -138,7 +140,7 @@ static CalMessage *i_new_message(CalBuddy *buddy)
     CalMessage *message;
 
     if (buddy->message_count >= PHIRAP_MAX_MESSAGES)
-        i_drop_old_messages(buddy);
+        i_drop_messages(buddy, 0, CAL_DROP_MESSAGES);
     if (buddy->message_count >= buddy->message_size)
     {
         uint32_t size = buddy->message_size == 0 ? 16 : buddy->message_size * 2;
@@ -226,6 +228,7 @@ static CalMessage *i_add_message(Backend *backend, const uint32_t index, const b
     message->text = copy;
     message->marks = cal_text_copy(marks);
     message->own = own;
+    message->sent = (uint64_t)now;
     if (own == FALSE)
         buddy->writing = 0;
     buddy->last_chat = (uint64_t)now;
@@ -479,6 +482,39 @@ static CalMessage *i_find_message(Backend *backend, const uint32_t index, const 
     return NULL;
 }
 
+static void i_message_sent(Backend *backend, Session *session, const char_t *handle,
+                           const char_t *id, const char_t *server)
+{
+    CalMessage *message = i_find_message(backend, i_find_buddy(backend, session->id, handle), id);
+    char_t *all;
+
+    if (message == NULL || message->own == FALSE || server[0] == '\0')
+        return;
+    all = message->server != NULL && message->server[0] != '\0'
+              ? cal_text_format("%s,%s", message->server, server) : cal_text_copy(server);
+    if (all == NULL)
+        return;
+    cal_text_free(&message->server);
+    message->server = all;
+    session->dirty = TRUE;
+}
+
+static void i_message_revoked(Backend *backend, Session *session, const char_t *handle,
+                              const char_t *id, const bool_t revoked)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, handle);
+    const CalMessage *message = i_find_message(backend, index, id);
+
+    if (index >= backend->count)
+        return;
+    if (revoked == TRUE && message != NULL && message->own == TRUE)
+        i_drop_messages(&backend->buddies[index],
+                        (uint32_t)(message - backend->buddies[index].messages), 1);
+    i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE,
+                 revoked == TRUE ? "Message deleted for everyone"
+                                 : "The message could not be deleted for everyone");
+}
+
 static void i_set_image(Backend *backend, Session *session, const char_t *handle, const char_t *id,
                         const char_t *path)
 {
@@ -601,6 +637,15 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
         else if (event.type == ekCAL_TG_EVENT_TYPING)
         {
             i_set_writer(backend, session, event.jid, event.name, event.width, 8);
+        }
+        else if (event.type == ekCAL_TG_EVENT_SENT)
+        {
+            i_message_sent(backend, session, event.jid, event.id, event.text);
+        }
+        else if (event.type == ekCAL_TG_EVENT_REVOKED || event.type == ekCAL_TG_EVENT_REVOKE_FAILED)
+        {
+            i_message_revoked(backend, session, event.jid, event.id,
+                              event.type == ekCAL_TG_EVENT_REVOKED ? TRUE : FALSE);
         }
         else if (event.type == ekCAL_TG_EVENT_CONNECTION)
         {
@@ -749,12 +794,25 @@ static void i_poll_whatsapp_events(Backend *backend, Session *session)
                     message->image_width = event.width;
                     message->image_height = event.height;
                     message->progress = event.progress;
+                    if (event.when > 0)
+                        message->sent = event.when;
+                    if (event.own == TRUE)
+                        message->server = cal_text_copy(event.text);
                 }
                 if (event.own == TRUE)
                     i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
                 else
                     i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, PHIRAP_MESSAGE_EVENT);
             }
+        }
+        else if (event.type == ekCAL_WA_EVENT_SENT)
+        {
+            i_message_sent(backend, session, event.jid, event.id, event.text);
+        }
+        else if (event.type == ekCAL_WA_EVENT_REVOKED || event.type == ekCAL_WA_EVENT_REVOKE_FAILED)
+        {
+            i_message_revoked(backend, session, event.jid, event.id,
+                              event.type == ekCAL_WA_EVENT_REVOKED ? TRUE : FALSE);
         }
         else if (event.type == ekCAL_WA_EVENT_UNDELIVERED)
         {
@@ -1885,7 +1943,9 @@ static bool_t i_store_session(const Backend *backend, const Session *session)
             i_write_escaped(file, message->remote);
             fputc('|', file);
             i_write_escaped(file, message->id);
-            fprintf(file, "|%llu|\n", (unsigned long long)message->size);
+            fprintf(file, "|%llu|", (unsigned long long)message->size);
+            i_write_escaped(file, message->server);
+            fprintf(file, "|%llu|\n", (unsigned long long)message->sent);
         }
     }
 
@@ -2060,6 +2120,10 @@ static void i_restore_session(Backend *backend, const Session *session, const bo
             cal_text_free(&text);
             text = i_message_field(line, 12);
             message->size = text != NULL ? (uint64_t)strtoull(text, NULL, 10) : 0;
+            cal_text_free(&text);
+            message->server = i_message_field(line, 13);
+            text = i_message_field(line, 14);
+            message->sent = text != NULL ? (uint64_t)strtoull(text, NULL, 10) : 0;
             cal_text_free(&text);
         }
     }
@@ -2496,34 +2560,47 @@ bool_t cal_backend_add_buddy(Backend *backend, const uint32_t account, const cha
     return TRUE;
 }
 
+static void i_own_id(char_t *id, const uint32_t size)
+{
+    static uint32_t number = 0;
+
+    number += 1;
+    bstd_sprintf(id, size, "own-%lu-%u", (unsigned long)time(NULL), (unsigned)number);
+}
+
 bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *text)
 {
     const CalBuddy *buddy;
     const Session *session;
+    CalMessage *message;
+    char_t id[32];
 
     if (backend == NULL || index >= backend->count || text == NULL || text[0] == '\0')
         return FALSE;
 
     buddy = &backend->buddies[index];
+    i_own_id(id, sizeof(id));
     session = i_session(backend, buddy->account);
     if (session == NULL || i_session_online(session) == FALSE || buddy->status == ekCAL_OFFLINE)
         return FALSE;
 
     if (i_is_telegram(session->account.protocol) == TRUE)
     {
-        if (cal_telegram_send(session->telegram, buddy->handle, text) == FALSE)
+        if (cal_telegram_send(session->telegram, buddy->handle, id, text) == FALSE)
             return FALSE;
     }
     else if (i_is_whatsapp(session->account.protocol) == TRUE)
     {
-        if (cal_whatsapp_send(session->whatsapp, buddy->handle, text) == FALSE)
+        if (cal_whatsapp_send(session->whatsapp, buddy->handle, id, text) == FALSE)
             return FALSE;
     }
     else if (cal_xmpp_send(session->xmpp, buddy->handle, text) == FALSE)
     {
         return FALSE;
     }
-    i_add_message(backend, index, TRUE, text, NULL);
+    message = i_add_message(backend, index, TRUE, text, NULL);
+    if (message != NULL)
+        bstd_sprintf(message->id, sizeof(message->id), "%s", id);
     return TRUE;
 }
 
@@ -2603,14 +2680,6 @@ bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index)
                ? TRUE : FALSE;
 }
 
-static void i_own_id(char_t *id, const uint32_t size)
-{
-    static uint32_t number = 0;
-
-    number += 1;
-    bstd_sprintf(id, size, "own-%lu-%u", (unsigned long)time(NULL), (unsigned)number);
-}
-
 bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char_t *path,
                               const uint32_t width, const uint32_t height, const char_t *caption)
 {
@@ -2626,7 +2695,7 @@ bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char
     session = i_session(backend, buddy->account);
     if (i_session_online(session) == FALSE)
         return FALSE;
-    id[0] = '\0';
+    i_own_id(id, sizeof(id));
     if (i_is_whatsapp(session->account.protocol) == TRUE)
     {
         CalFile file;
@@ -2636,11 +2705,10 @@ bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char
         file.caption = caption;
         file.width = width;
         file.height = height;
-        i_own_id(id, sizeof(id));
         if (cal_whatsapp_send_file(session->whatsapp, buddy->handle, id, &file, TRUE) == FALSE)
             return FALSE;
     }
-    else if (cal_telegram_send_photo(session->telegram, buddy->handle, path, width, height,
+    else if (cal_telegram_send_photo(session->telegram, buddy->handle, id, path, width, height,
                                      caption) == FALSE)
     {
         return FALSE;
@@ -2789,6 +2857,63 @@ const CalMessage *cal_backend_message(const Backend *backend, const uint32_t ind
         return NULL;
 
     return &buddy->messages[message];
+}
+
+const char_t *cal_backend_revoke_problem(const Backend *backend, const uint32_t index,
+                                         const uint32_t number)
+{
+    const CalMessage *message = cal_backend_message(backend, index, number);
+    const Session *session;
+
+    if (message == NULL || message->own == FALSE)
+        return "Only your own messages can be deleted for everyone.";
+    session = i_session(backend, backend->buddies[index].account);
+    if (session == NULL || (i_is_telegram(session->account.protocol) == FALSE
+                            && i_is_whatsapp(session->account.protocol) == FALSE))
+        return "This works only in Telegram and WhatsApp chats.";
+    if (message->server == NULL || (unsigned char)message->server[0] <= ' ')
+        return "This message cannot be deleted for everyone. It was not delivered yet, or it was sent "
+               "before Phirap could do this. You can still delete it on your phone.";
+    if (i_is_whatsapp(session->account.protocol) == TRUE
+        && (uint64_t)time(NULL) > message->sent + CAL_REVOKE_SECONDS)
+        return "WhatsApp allows this only for about two days after sending.";
+    if (i_session_online(session) == FALSE)
+        return "This account is not connected.";
+    return NULL;
+}
+
+bool_t cal_backend_revoke(Backend *backend, const uint32_t index, const uint32_t number)
+{
+    const CalMessage *message;
+    const CalBuddy *buddy;
+    const Session *session;
+
+    if (cal_backend_revoke_problem(backend, index, number) != NULL)
+        return FALSE;
+    buddy = &backend->buddies[index];
+    message = &buddy->messages[number];
+    session = i_session(backend, buddy->account);
+    if (i_is_whatsapp(session->account.protocol) == TRUE)
+        return cal_whatsapp_revoke(session->whatsapp, buddy->handle, message->id, message->server);
+    return cal_telegram_revoke(session->telegram, buddy->handle, message->id, message->server);
+}
+
+bool_t cal_backend_delete_messages(Backend *backend, const uint32_t index, const uint32_t first,
+                                   const uint32_t count)
+{
+    CalBuddy *buddy;
+    Session *session;
+
+    if (backend == NULL || index >= backend->count)
+        return FALSE;
+    buddy = &backend->buddies[index];
+    if (count == 0 || first >= buddy->message_count || count > buddy->message_count - first)
+        return FALSE;
+    i_drop_messages(buddy, first, count);
+    session = i_session(backend, buddy->account);
+    if (session != NULL)
+        session->dirty = TRUE;
+    return cal_backend_store(backend);
 }
 
 bool_t cal_backend_set_status(Backend *backend, const cal_status_t status, const char_t *text)

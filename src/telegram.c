@@ -33,6 +33,8 @@
 #define CAL_TG_MESSAGE_UNITS 4000
 #define CAL_TG_PHOTO_SIDE 1280
 #define CAL_TG_TRANSFERS 32
+#define CAL_TG_SENT 128
+#define CAL_TG_REVOKES 16
 
 struct TdJson;
 
@@ -51,6 +53,20 @@ typedef struct _transfer_t
     char_t jid[64];
     char_t id[32];
 } Transfer;
+
+typedef struct _sent_t
+{
+    char_t jid[64];
+    char_t id[32];
+    char_t old[32];
+} Sent;
+
+typedef struct _revoke_t
+{
+    char_t jid[64];
+    char_t id[32];
+    char_t *server;
+} Revoke;
 
 struct _telegram_backend_t
 {
@@ -84,6 +100,10 @@ struct _telegram_backend_t
     bool_t parameters_sent;
     Transfer transfers[CAL_TG_TRANSFERS];
     uint32_t next_transfer;
+    Sent sent[CAL_TG_SENT];
+    uint32_t next_sent;
+    Revoke revokes[CAL_TG_REVOKES];
+    uint32_t next_revoke;
 #endif
 };
 
@@ -1461,14 +1481,116 @@ static void i_process_progress(TelegramBackend *backend, const char_t *json)
     i_file_event(backend, ekCAL_TG_EVENT_PROGRESS, transfer->jid, transfer->id, percent, NULL);
 }
 
-static void i_process_sent(TelegramBackend *backend, const char_t *json)
+static void i_sent_event(TelegramBackend *backend, const char_t *jid, const char_t *id,
+                         const char_t *server)
+{
+    CalTelegramEvent event;
+
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_SENT;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", jid);
+    bstd_sprintf(event.id, sizeof(event.id), "%s", id);
+    bstd_sprintf(event.text, sizeof(event.text), "%s", server);
+    i_push_event(backend, &event);
+}
+
+static void i_process_delivered(TelegramBackend *backend, const char_t *json)
+{
+    const char_t *message;
+    char_t jid[64];
+    char_t old[32];
+    char_t server[32];
+    uint32_t i;
+
+    json = i_json_space(json);
+    message = i_member_object(json, "message");
+    if (i_member_string(json, "old_message_id", old, sizeof(old)) == FALSE
+        || i_member_string(message, "chat_id", jid, sizeof(jid)) == FALSE
+        || i_member_string(message, "id", server, sizeof(server)) == FALSE)
+        return;
+    for (i = 0; i < CAL_TG_SENT; i += 1)
+    {
+        Sent *sent = &backend->sent[i];
+
+        if (strcmp(sent->old, old) == 0 && strcmp(sent->jid, jid) == 0)
+        {
+            i_sent_event(backend, jid, sent->id, server);
+            memset(sent, 0, sizeof(*sent));
+            return;
+        }
+    }
+}
+
+static Revoke *i_find_revoke(TelegramBackend *backend, const char_t *jid, const char_t *id)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_TG_REVOKES; i += 1)
+    {
+        Revoke *revoke = &backend->revokes[i];
+
+        if (revoke->server != NULL && strcmp(revoke->jid, jid) == 0 && strcmp(revoke->id, id) == 0)
+            return revoke;
+    }
+    return NULL;
+}
+
+static void i_process_properties(TelegramBackend *backend, struct TdJson *client, const char_t *json)
+{
+    char_t jid[64];
+    char_t id[32];
+    char_t *request = NULL;
+    Revoke *revoke;
+
+    json = i_json_space(json);
+    if (i_extra(json, "may:", jid, sizeof(jid), id, sizeof(id)) == FALSE)
+        return;
+    revoke = i_find_revoke(backend, jid, id);
+    if (revoke != NULL && i_member_bool(json, "can_be_deleted_for_all_users") == TRUE)
+        request = cal_text_format("{\"@type\":\"deleteMessages\",\"chat_id\":\"%s\","
+                                  "\"message_ids\":[%s],\"revoke\":true,\"@extra\":\"revoke:%s:%s\"}",
+                                  jid, revoke->server, jid, id);
+    if (revoke != NULL)
+        cal_text_free(&revoke->server);
+    if (request != NULL)
+        td_json_client_send(client, request);
+    else
+        i_file_event(backend, ekCAL_TG_EVENT_REVOKE_FAILED, jid, id, 0, NULL);
+    cal_text_free(&request);
+}
+
+static void i_process_done(TelegramBackend *backend, const char_t *json)
 {
     char_t jid[64];
     char_t id[32];
 
+    if (i_extra(i_json_space(json), "revoke:", jid, sizeof(jid), id, sizeof(id)) == TRUE)
+        i_file_event(backend, ekCAL_TG_EVENT_REVOKED, jid, id, 0, NULL);
+}
+
+static void i_process_sent(TelegramBackend *backend, const char_t *json)
+{
+    char_t jid[64];
+    char_t id[32];
+    char_t server[32];
+    Sent *sent;
+
     json = i_json_space(json);
-    if (i_extra(json, "send:", jid, sizeof(jid), id, sizeof(id)) == TRUE && id[0] == 'o')
-        i_add_transfer(backend, i_content_file(i_member_object(json, "content")), jid, id);
+    if (i_extra(json, "send:", jid, sizeof(jid), id, sizeof(id)) == FALSE || id[0] != 'o')
+        return;
+    i_add_transfer(backend, i_content_file(i_member_object(json, "content")), jid, id);
+    if (i_member_string(json, "id", server, sizeof(server)) == FALSE)
+        return;
+    if (i_member_object(json, "sending_state") == NULL)
+    {
+        i_sent_event(backend, jid, id, server);
+        return;
+    }
+    sent = &backend->sent[backend->next_sent];
+    backend->next_sent = (backend->next_sent + 1) % CAL_TG_SENT;
+    bstd_sprintf(sent->jid, sizeof(sent->jid), "%s", jid);
+    bstd_sprintf(sent->id, sizeof(sent->id), "%s", id);
+    bstd_sprintf(sent->old, sizeof(sent->old), "%s", server);
 }
 
 static void i_process_fetch(TelegramBackend *backend, struct TdJson *client, const char_t *json)
@@ -1598,6 +1720,16 @@ static void i_process_failed(TelegramBackend *backend, const char_t *json)
     char_t id[32];
 
     json = i_json_space(json);
+    if (i_extra(json, "may:", jid, sizeof(jid), id, sizeof(id)) == TRUE
+        || i_extra(json, "revoke:", jid, sizeof(jid), id, sizeof(id)) == TRUE)
+    {
+        Revoke *revoke = i_find_revoke(backend, jid, id);
+
+        if (revoke != NULL)
+            cal_text_free(&revoke->server);
+        i_file_event(backend, ekCAL_TG_EVENT_REVOKE_FAILED, jid, id, 0, NULL);
+        return;
+    }
     if (i_extra(json, "send:", jid, sizeof(jid), id, sizeof(id)) == TRUE
         || i_extra(json, "file:", jid, sizeof(jid), id, sizeof(id)) == TRUE
         || i_extra(json, "fetch:", jid, sizeof(jid), id, sizeof(id)) == TRUE)
@@ -2038,6 +2170,12 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
         i_process_progress(backend, json);
     else if (strcmp(type, "message") == 0)
         i_process_sent(backend, json);
+    else if (strcmp(type, "updateMessageSendSucceeded") == 0)
+        i_process_delivered(backend, json);
+    else if (strcmp(type, "messageProperties") == 0)
+        i_process_properties(backend, client, json);
+    else if (strcmp(type, "ok") == 0)
+        i_process_done(backend, json);
     else if (strcmp(type, "updateMessageSendFailed") == 0 || strcmp(type, "error") == 0)
         i_process_failed(backend, json);
 }
@@ -2081,11 +2219,11 @@ static void i_send_message(struct TdJson *client, const CalTelegramOut *item)
         {
             piece[length] = '\0';
             i_json_escape(escaped, (uint32_t)size, piece);
-            request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:-\",\"chat_id\":\"%s\","
+            request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:%s\",\"chat_id\":\"%s\","
                                       "\"input_message_content\":{\"@type\":\"inputMessageText\","
                                       "\"text\":{\"@type\":\"formattedText\",\"text\":\"%s\"},"
                                       "\"disable_web_page_preview\":false}}",
-                                      chat_id, chat_id, escaped);
+                                      chat_id, item->id, chat_id, escaped);
         }
         if (request != NULL)
             td_json_client_send(client, request);
@@ -2115,13 +2253,14 @@ static void i_send_photo(struct TdJson *client, const CalTelegramOut *item)
 
     i_json_escape(chat_id, sizeof(chat_id), item->jid);
     if (path != NULL && caption != NULL)
-        request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:-\",\"chat_id\":\"%s\","
+        request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:%s\",\"chat_id\":\"%s\","
                                   "\"input_message_content\":{\"@type\":\"inputMessagePhoto\","
                                   "\"photo\":{\"@type\":\"inputPhoto\","
                                   "\"photo\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},"
                                   "\"width\":%u,\"height\":%u},"
                                   "\"caption\":{\"@type\":\"formattedText\",\"text\":\"%s\"}}}",
-                                  chat_id, chat_id, path, (unsigned)item->width, (unsigned)item->height,
+                                  chat_id, item->id, chat_id, path, (unsigned)item->width,
+                                  (unsigned)item->height,
                                   caption);
     if (request != NULL)
         td_json_client_send(client, request);
@@ -2202,6 +2341,27 @@ static void i_send_writing(struct TdJson *client, const CalTelegramOut *item)
     td_json_client_send(client, request);
 }
 
+static void i_send_revoke(TelegramBackend *backend, struct TdJson *client, const CalTelegramOut *item)
+{
+    Revoke *revoke = i_find_revoke(backend, item->jid, item->id);
+    char_t request[400];
+
+    if (revoke == NULL)
+    {
+        revoke = &backend->revokes[backend->next_revoke];
+        backend->next_revoke = (backend->next_revoke + 1) % CAL_TG_REVOKES;
+    }
+    cal_text_free(&revoke->server);
+    bstd_sprintf(revoke->jid, sizeof(revoke->jid), "%s", item->jid);
+    bstd_sprintf(revoke->id, sizeof(revoke->id), "%s", item->id);
+    revoke->server = cal_text_copy(item->body);
+    bstd_sprintf(request, sizeof(request),
+                 "{\"@type\":\"getMessageProperties\",\"chat_id\":\"%s\",\"message_id\":%.*s,"
+                 "\"@extra\":\"may:%s:%s\"}",
+                 item->jid, (int)strcspn(item->body, ","), item->body, item->jid, item->id);
+    td_json_client_send(client, request);
+}
+
 static void i_process_outgoing(TelegramBackend *backend, struct TdJson *client)
 {
     CalTelegramOut item;
@@ -2220,6 +2380,8 @@ static void i_process_outgoing(TelegramBackend *backend, struct TdJson *client)
             i_send_fetch(client, &item);
         else if (item.type == ekCAL_TG_OUT_WRITING)
             i_send_writing(client, &item);
+        else if (item.type == ekCAL_TG_OUT_REVOKE)
+            i_send_revoke(backend, client, &item);
         cal_text_free(&item.body);
         cal_text_free(&item.path);
     }
@@ -2304,6 +2466,12 @@ void cal_telegram_destroy(TelegramBackend **backend)
 
 #if PHIRAP_HAVE_TELEGRAM
     i_stop_thread(*backend);
+    {
+        uint32_t i;
+
+        for (i = 0; i < CAL_TG_REVOKES; i += 1)
+            cal_text_free(&(*backend)->revokes[i].server);
+    }
 #endif
     i_clear_queues(*backend);
     bmutex_close(&(*backend)->mutex);
@@ -2439,7 +2607,8 @@ bool_t cal_telegram_is_connected(const TelegramBackend *backend)
 #endif
 }
 
-bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const char_t *text)
+bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                         const char_t *text)
 {
     CalTelegramOut item;
 
@@ -2452,6 +2621,7 @@ bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const 
     memset(&item, 0, sizeof(item));
     item.type = ekCAL_TG_OUT_MESSAGE;
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    bstd_sprintf(item.id, sizeof(item.id), "%s", id);
     item.body = cal_text_copy(text);
     if (item.body == NULL)
         return FALSE;
@@ -2461,8 +2631,29 @@ bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const 
     return FALSE;
 }
 
-bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, const char_t *path,
-                               const uint32_t width, const uint32_t height, const char_t *caption)
+bool_t cal_telegram_revoke(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                           const char_t *server)
+{
+    CalTelegramOut item;
+
+    if (backend == NULL || cal_telegram_available() == FALSE
+        || cal_telegram_is_connected(backend) == FALSE || server == NULL || server[0] == '\0'
+        || server[strspn(server, "0123456789,")] != '\0')
+        return FALSE;
+
+    memset(&item, 0, sizeof(item));
+    item.type = ekCAL_TG_OUT_REVOKE;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    bstd_sprintf(item.id, sizeof(item.id), "%s", id);
+    item.body = cal_text_copy(server);
+    if (item.body != NULL && i_push_out(backend, &item) == TRUE)
+        return TRUE;
+    cal_text_free(&item.body);
+    return FALSE;
+}
+
+bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                               const char_t *path, const uint32_t width, const uint32_t height, const char_t *caption)
 {
     CalTelegramOut item;
 
@@ -2474,6 +2665,7 @@ bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, 
     memset(&item, 0, sizeof(item));
     item.type = ekCAL_TG_OUT_PHOTO;
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    bstd_sprintf(item.id, sizeof(item.id), "%s", id);
     item.body = cal_text_copy(caption != NULL ? caption : "");
     item.path = cal_text_copy(path);
     item.width = width;

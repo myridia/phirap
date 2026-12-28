@@ -17,64 +17,64 @@ Phirap uses XMPP through libstrophe for TLS login, roster, presence and direct m
 
 ## Build and run
 
-NAppGUI must be installed first. The `ask.sh` tasks can install it and build the app:
+Each system has its own section below and its own build file: `cmake/linux.cmake`, `cmake/macos.cmake` and `cmake/windows.cmake`. `cmake/common.cmake` holds what they share.
 
-```bash
-./ask.sh
-```
+On every system, `./ask.sh` opens a menu: task **8** installs everything Phirap needs, task **4** builds and starts it, task **6** cleans up. `./build.sh` builds and starts it directly, `./run.sh` starts an existing build. To use Telegram, copy `telegram-app.example.json` to `telegram-app.json` first and fill in your own app key.
 
-Direct build and run:
+XMPP, Telegram and WhatsApp are optional: when a library or Go is missing, Phirap still builds without that part, and the build output says so.
 
-```bash
-./build.sh
-```
+| Option | Meaning |
+|---|---|
+| `-DPHIRAP_ENABLE_XMPP=OFF`, `..._TELEGRAM=OFF`, `..._WHATSAPP=OFF` | Leave this part out |
+| `-DPHIRAP_REQUIRE_XMPP=ON`, `..._TELEGRAM=ON`, `..._WHATSAPP=ON` | Stop with an error when this part cannot be built |
+| `NAPPGUI_DIR=/path/to/nappgui` (environment) | NAppGUI is in another folder |
 
-Run an existing build:
+The setup tasks keep the sources of NAppGUI and TDLib in `~/.cache/phirap/`, outside this folder.
 
-```bash
-./run.sh
-```
-
-Clean the build output:
-
-```bash
-./ask.sh
-```
-
-Choose task **6**, or remove `build/` and `dist/` directly.
-
-The binary is written to `build/Release/bin/phirap`.
-
-Backends are enabled only when their libraries are found. Windows CI installs TDLib through vcpkg, downloads the externpro libstrophe/libexpat/OpenSSL static packages into `vendor/windows-deps`, and passes that prefix to CMake. On a local Windows build, choose task **7** or **8** in `./ask.sh` to install those packages, or supply your own libstrophe through `CMAKE_PREFIX_PATH` or `STROPHE_INCLUDE_DIR`/`STROPHE_LIBRARY`. `tdjson.dll` plus its OpenSSL/zlib DLLs are copied next to `phirap.exe`.
-
-NAppGUI is expected in `/usr/local/nappgui` on Linux/macOS and `C:/nappgui` on Windows. Override the SDK location with `NAPPGUI_DIR=/path/to/nappgui`. Setup tasks clone the NAppGUI source into `~/.cache/phirap/nappgui_src`, outside the repository, so the project stays clean.
-
-The XMPP and Telegram backends are optional at build time. CMake detects libstrophe and `tdjson` through `pkg-config` or a normal library search. Detected library directories are added to the executable's RPATH so the build can run without extra `LD_LIBRARY_PATH` settings. Without a backend library, Phirap still builds but that protocol cannot connect.
-
-Run task **7** in `./ask.sh` to install only the XMPP dependencies, or task **8** to install everything Phirap needs. Task 8 installs NAppGUI plus libstrophe, TDLib, libcurl, cJSON, OpenSSL, Expat, zlib, pkg-config and the build tools for the current platform. IRC needs no extra library.
-
-Manual equivalents:
+### Linux
 
 ```bash
 # Debian/Ubuntu
-sudo apt install build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev
+sudo apt install build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev golang-go
 
 # Fedora
-sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel
-
-# macOS
-brew install cmake git pkg-config openssl@3 expat libstrophe curl cjson tdlib
+sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel golang
 ```
 
-Ubuntu and Debian do not ship TDLib as a normal development package, so task 8 builds TDLib from source into `~/.cache/phirap/tdlib_src` and installs `libtdjson` when it is not already available.
+- NAppGUI goes to `/usr/local/nappgui` (task **3**)
+- Debian and Ubuntu have no TDLib package, so task **8** builds it from source, which takes a while
+- Result: `build/Release/bin/phirap`
+- Release: `phirap-linux-x86_64.tar.gz`. Unpack it and start `phirap`. It needs Ubuntu 22.04, Debian 12 or newer, with GTK 3
 
-On Windows, install the vcpkg packages:
+### macOS
 
-```text
-vcpkg install libstrophe:x64-windows openssl:x64-windows expat:x64-windows zlib:x64-windows curl:x64-windows cjson:x64-windows tdlib:x64-windows
+```bash
+brew install cmake git pkgconf openssl@3 expat libstrophe tdlib webp go
 ```
 
-Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use `-DPHIRAP_ENABLE_XMPP=OFF` or `-DPHIRAP_ENABLE_TELEGRAM=OFF` to disable that protocol's detection; the app will build but that protocol cannot connect. If a library is missing but you want configuration to fail instead of disabling the backend, pass `-DPHIRAP_REQUIRE_XMPP=ON` or `-DPHIRAP_REQUIRE_TELEGRAM=ON`.
+- Xcode is needed too, and NAppGUI goes to `/usr/local/nappgui` (task **2**)
+- Result: `build/Release/bin/phirap.app`
+- Release: `phirap-macos-arm64.dmg` for Macs with an Apple chip and macOS 15 or newer. All libraries are inside, Homebrew is not needed
+- The app is not registered with Apple. macOS therefore blocks the first start; allow it under **System Settings → Privacy & Security → Open Anyway**
+- Not on macOS yet: spell checking, dropping files into a chat, the icon near the clock and the theme setting
+
+### Windows
+
+Install Visual Studio with C++, CMake, Git, Go and [vcpkg](https://vcpkg.io), then in Git Bash:
+
+```bash
+vcpkg install openssl:x64-windows expat:x64-windows libwebp:x64-windows tdlib:x64-windows
+export VCPKG_INSTALLATION_ROOT=C:/vcpkg
+./build.sh
+```
+
+- NAppGUI goes to `C:/nappgui` (task **1**)
+- libstrophe is not in vcpkg; the build downloads its source and compiles it (`cmake/libstrophe.cmake`)
+- `cacert.pem`, the list of trusted certificates for XMPP, is put next to `phirap.exe`
+- Result: `build/Release/bin/phirap.exe`
+- Release: `phirap-windows-x64.zip`. Unpack the whole folder and start `phirap.exe`; the files belong together
+- The program is not signed, so Windows may warn at the first start: **More info → Run anyway**
+- Not on Windows yet: spell checking, dropping files into a chat, the icon near the clock and the theme setting
 
 ### WhatsApp
 
@@ -107,6 +107,11 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - **Settings → Check spelling** (Linux): wrong words get a red wavy line in the write box, and a right-click offers suggestions and **Add to dictionary**. English, German and Spanish can be checked together; a word is right if one of them knows it. The dictionaries are the installed `hunspell-*` packages, and no text leaves the computer
 - **Icon near the clock** (Linux): a click shows or hides the contact list, or opens the chat with a new message (red dot); grey means not connected. Closing the contact list keeps Phirap running; **Quit Phirap** is in the right-click menu. It can be switched off in **Settings**
 - **Settings → Theme**: *Automatic*, *Light* or *Dark* (Linux; macOS follows the system), with a **Restart Now** button
+- Text in a chat can be marked with the mouse, also over several messages, and copied with Ctrl+C (Cmd+C on macOS) or a right-click. Copies of several messages have the time and name in front of each. Ctrl+A or **Mark Whole Chat** marks everything
+- **Delete Message...** in the right-click menu removes a message from Phirap, after a question; with several messages marked, **Delete Marked Messages...** or the Delete key removes them together. Only the copy in Phirap goes away: the other person and the phone keep theirs, and pictures and files stay on the disk
+- **Delete for Everyone...** (Telegram and WhatsApp) also removes an own message on the phone and for the other person. WhatsApp allows it for about two days and shows that a message was deleted. It works for messages sent since this was added
+- Menu at the top of every chat window: **Conversation** (send a file, emotions, save the whole conversation as a text file, delete it, close), **Edit** (copy, paste, mark, delete marked messages) and **Options** (bubbles, log, settings)
+- The message box shows two lines and scrolls when the text is longer. Enter sends, and on Linux Shift+Enter starts a new line; empty lines before and after the text are left out
 - "Anna is writing..." above the message box, also while a voice message is recorded; in groups with the name of the writer. **Settings → Show others when I am writing** sends the same to others; it is off at first
 - The contact list shows the app of each contact (WhatsApp, Telegram, XMPP) in its own column; **Settings** turns it off
 - WhatsApp contacts and groups show their own pictures. They load slowly one after the other, those with chats first
@@ -122,7 +127,11 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - `src/xmpp.c` / `src/xmpp.h` — libstrophe backend and worker-thread event queue
 - `src/telegram.c` / `src/telegram.h` — TDLib JSON backend and worker-thread event queue
 - `src/res/` — application icons
-- `CMakeLists.txt` — top-level NAppGUI project
+- `src/whatsapp.c` / `src/process.c` — connection to the WhatsApp helper and starting it as a program
+- `whatsapp/` — the WhatsApp helper in Go
+- `CMakeLists.txt` — the shared part of the build
+- `cmake/` — one build file per system, the shared functions and libstrophe for Windows
+- `tools/package_linux.sh`, `package_macos.sh`, `package_windows.ps1` — pack a finished build with its libraries into `dist/`
 - `src/CMakeLists.txt` — desktop app target
 - `build.sh` — configure, build and run
 - `run.sh` — run an existing build

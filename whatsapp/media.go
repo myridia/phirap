@@ -326,7 +326,10 @@ func (b *bridge) sendMedia(item outgoingMedia) error {
 	}
 	sendCtx, sendCancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer sendCancel()
-	_, err = b.client.SendMessage(sendCtx, jid, msg)
+	sent, err := b.client.SendMessage(sendCtx, jid, msg)
+	if err == nil {
+		emit("sent", item.chat, item.id, sent.ID)
+	}
 	return err
 }
 

@@ -1,5 +1,6 @@
 # Prerequisites
 *.d
+!ask.d/
 build/
 dist/
 # Object files

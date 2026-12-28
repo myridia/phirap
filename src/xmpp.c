@@ -849,6 +849,31 @@ static int i_presence_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *us
     return 1;
 }
 
+static void i_set_certificates(xmpp_conn_t *conn)
+{
+#if defined(__APPLE__)
+    const char_t *path = "/etc/ssl/cert.pem";
+
+    if (bfile_lstat(path, NULL, NULL, NULL, NULL) == TRUE)
+        xmpp_conn_set_cafile(conn, path);
+#elif defined(_WIN32)
+    char_t path[1100];
+    char_t *name;
+
+    memset(path, 0, sizeof(path));
+    if (bfile_dir_exec(path, 1024) == 0)
+        return;
+    name = strrchr(path, '\\');
+    if (name == NULL)
+        return;
+    bstd_sprintf(name + 1, (uint32_t)(sizeof(path) - (size_t)(name + 1 - path)), "cacert.pem");
+    if (bfile_lstat(path, NULL, NULL, NULL, NULL) == TRUE)
+        xmpp_conn_set_cafile(conn, path);
+#else
+    unref(conn);
+#endif
+}
+
 static uint32_t i_thread_main(XmppBackend *backend)
 {
     char_t jid[128];
@@ -881,6 +906,7 @@ static uint32_t i_thread_main(XmppBackend *backend)
     bmutex_unlock(backend->mutex);
 
     xmpp_conn_set_flags(conn, XMPP_CONN_FLAG_MANDATORY_TLS);
+    i_set_certificates(conn);
     xmpp_conn_set_jid(conn, jid);
     xmpp_conn_set_pass(conn, password);
 
@@ -1045,6 +1071,7 @@ bool_t cal_xmpp_test_connection(const char_t *jid, const char_t *password, const
     }
 
     xmpp_conn_set_flags(conn, XMPP_CONN_FLAG_MANDATORY_TLS);
+    i_set_certificates(conn);
     xmpp_conn_set_jid(conn, jid);
     xmpp_conn_set_pass(conn, password != NULL ? password : "");
     xmpp_global_timed_handler_add(ctx, i_test_timed_handler, 500, &state);
