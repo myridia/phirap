@@ -106,10 +106,10 @@ static void i_draw_dot(GdkPixbuf **picture, const gint size)
 
     gdk_cairo_set_source_pixbuf(cr, *picture, 0, 0);
     cairo_paint(cr);
-    cairo_arc(cr, size - radius - edge, radius + edge, radius + edge, 0, 2 * G_PI);
+    cairo_arc(cr, size - radius - edge, size - radius - edge, radius + edge, 0, 2 * G_PI);
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_fill(cr);
-    cairo_arc(cr, size - radius - edge, radius + edge, radius, 0, 2 * G_PI);
+    cairo_arc(cr, size - radius - edge, size - radius - edge, radius, 0, 2 * G_PI);
     cairo_set_source_rgb(cr, 0.9, 0.1, 0.1);
     cairo_fill(cr);
     cairo_destroy(cr);
