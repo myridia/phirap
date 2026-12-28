@@ -2043,3 +2043,55 @@ bool_t cal_backend_restore(Backend *backend)
                      i_disconnected_text(backend->protocol));
     return TRUE;
 }
+
+static bool_t i_settings_path(char_t *out, const uint32_t size)
+{
+    char_t dir[1024];
+
+    if (i_config_dir(dir, sizeof(dir)) == FALSE)
+        return FALSE;
+#if defined(_WIN32)
+    bstd_sprintf(out, size, "%s\\settings.txt", dir);
+#else
+    bstd_sprintf(out, size, "%s/settings.txt", dir);
+#endif
+    return TRUE;
+}
+
+bool_t cal_settings_show_log(void)
+{
+    char_t path[1200];
+    char_t line[128];
+    bool_t show = TRUE;
+    FILE *file;
+
+    if (i_settings_path(path, sizeof(path)) == FALSE)
+        return TRUE;
+    file = fopen(path, "rb");
+    if (file == NULL)
+        return TRUE;
+    while (fgets(line, sizeof(line), file) != NULL)
+    {
+        if (strncmp(line, "show_log=", 9) == 0)
+            show = line[9] == '0' ? FALSE : TRUE;
+    }
+    fclose(file);
+    return show;
+}
+
+bool_t cal_settings_set_show_log(const bool_t show)
+{
+    char_t path[1200];
+    FILE *file;
+    int written;
+
+    if (i_settings_path(path, sizeof(path)) == FALSE)
+        return FALSE;
+    file = fopen(path, "wb");
+    if (file == NULL)
+        return FALSE;
+    written = fprintf(file, "show_log=%d\n", show == TRUE ? 1 : 0);
+    if (fclose(file) != 0 || written < 0)
+        return FALSE;
+    return TRUE;
+}

@@ -3,6 +3,7 @@
 #include "backend.h"
 
 #include <nappgui.h>
+#include <core/coreall.h>
 #include <sewer/bstd.h>
 
 #include <ctype.h>
@@ -15,12 +16,17 @@
 #endif
 
 #define CAL_MAX_CHATS PHIRAP_MAX_BUDDIES
+#define CAL_MAX_LOG_PANES (CAL_MAX_CHATS + 8)
+#define CAL_LOG_SIZE 16384
+#define CAL_LOG_HEIGHT 160
 
 typedef struct _chat_t Chat;
 typedef struct _account_t Account;
 typedef struct _accountmanager_t AccountManager;
 typedef struct _buddyform_t BuddyForm;
 typedef struct _about_t About;
+typedef struct _logpane_t LogPane;
+typedef struct _settingsform_t SettingsForm;
 
 static void i_build_menu(App *app);
 
@@ -52,7 +58,6 @@ struct _account_t
     Label *password_label;
     Label *server_label;
     Label *result;
-    TextView *log;
     char_t api_id[32];
     char_t api_hash[64];
     char_t original[64];
@@ -86,6 +91,22 @@ struct _about_t
     Window *window;
 };
 
+struct _logpane_t
+{
+    App *app;
+    Window *window;
+    Layout *outer;
+    TextView *view;
+};
+
+struct _settingsform_t
+{
+    App *app;
+    Window *window;
+    Button *show_log;
+    Label *result;
+};
+
 struct _app_t
 {
     Window *window;
@@ -100,16 +121,23 @@ struct _app_t
     bool_t show_offline;
     Backend *backend;
     Chat *chats[CAL_MAX_CHATS];
+    LogPane panes[CAL_MAX_LOG_PANES];
+    char_t log_text[CAL_LOG_SIZE];
+    bool_t show_log;
 };
 
-static void i_account_log(Account *form, const char_t *text)
+static void i_log(App *app, const char_t *text)
 {
     char_t line[640];
     char_t stamp[32];
     struct tm *nowtm;
     time_t now;
+    size_t used;
+    size_t added;
+    bool_t trimmed = FALSE;
+    uint32_t i;
 
-    if (form == NULL || form->log == NULL || text == NULL)
+    if (app == NULL || text == NULL || text[0] == '\0')
         return;
     now = time(NULL);
     nowtm = localtime(&now);
@@ -117,9 +145,191 @@ static void i_account_log(Account *form, const char_t *text)
         strftime(stamp, sizeof(stamp), "%H:%M:%S", nowtm);
     else
         bstd_sprintf(stamp, sizeof(stamp), "--:--:--");
-    bstd_sprintf(line, sizeof(line), "[%s] %s\n", stamp, text);
-    textview_printf(form->log, "%s", line);
-    textview_scroll_caret(form->log);
+    bstd_sprintf(line, sizeof(line), "[%s] %.500s\n", stamp, text);
+
+    used = strlen(app->log_text);
+    added = strlen(line);
+    if (used + added + 1 > sizeof(app->log_text))
+    {
+        const char_t *cut = strchr(app->log_text + sizeof(app->log_text) / 2, '\n');
+
+        if (cut != NULL)
+            memmove(app->log_text, cut + 1, strlen(cut + 1) + 1);
+        else
+            app->log_text[0] = '\0';
+        used = strlen(app->log_text);
+        trimmed = TRUE;
+    }
+    memcpy(app->log_text + used, line, added + 1);
+
+    for (i = 0; i < CAL_MAX_LOG_PANES; i += 1)
+    {
+        TextView *view = app->panes[i].view;
+
+        if (view == NULL)
+            continue;
+        if (trimmed == TRUE)
+        {
+            textview_clear(view);
+            textview_writef(view, app->log_text);
+        }
+        else
+        {
+            textview_writef(view, line);
+        }
+        textview_scroll_caret(view);
+    }
+}
+
+static void i_OnLogCopyIdle(LogPane *pane, Event *e)
+{
+    if (pane->view != NULL)
+    {
+        textview_copy(pane->view);
+        textview_select(pane->view, -1, -1);
+    }
+    unref(e);
+}
+
+static void i_OnLogCopy(LogPane *pane, Event *e)
+{
+    if (pane->view != NULL)
+    {
+        textview_select(pane->view, 0, -1);
+        gui_OnIdle(listener(pane, i_OnLogCopyIdle, LogPane));
+    }
+    unref(e);
+}
+
+static void i_OnLogSave(LogPane *pane, Event *e)
+{
+    const char_t *types[] = {"log", "txt"};
+    const char_t *path = comwin_save_file(pane->window, "Save log", types, 2, NULL, "phirap.log");
+
+    if (path != NULL)
+    {
+        const byte_t *data = (const byte_t *)pane->app->log_text;
+        uint32_t size = (uint32_t)strlen(pane->app->log_text);
+
+        if (hfile_from_data(path, data, size, NULL) == TRUE)
+            i_log(pane->app, "Log saved.");
+        else
+            i_log(pane->app, "Could not save the log.");
+    }
+    unref(e);
+}
+
+static void i_OnLogClear(LogPane *pane, Event *e)
+{
+    App *app = pane->app;
+    uint32_t i;
+
+    app->log_text[0] = '\0';
+    for (i = 0; i < CAL_MAX_LOG_PANES; i += 1)
+    {
+        if (app->panes[i].view != NULL)
+            textview_clear(app->panes[i].view);
+    }
+    unref(e);
+}
+
+static Layout *i_layout_with_log(App *app, Window *window, Layout *content, const real32_t width)
+{
+    LogPane *pane = NULL;
+    Layout *outer;
+    Layout *box;
+    Layout *bar;
+    Label *title;
+    Button *copy;
+    Button *save;
+    Button *clear;
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_LOG_PANES && pane == NULL; i += 1)
+    {
+        if (app->panes[i].view == NULL)
+            pane = &app->panes[i];
+    }
+    if (pane == NULL)
+        return content;
+
+    outer = layout_create(1, 2);
+    box = layout_create(1, 2);
+    bar = layout_create(4, 1);
+    title = label_create();
+    copy = button_push();
+    save = button_push();
+    clear = button_push();
+
+    pane->app = app;
+    pane->window = window;
+    pane->outer = outer;
+    pane->view = textview_create();
+    textview_size(pane->view, s2df(width, 110));
+    textview_editable(pane->view, FALSE);
+    textview_wrap(pane->view, TRUE);
+    textview_scroll_visible(pane->view, FALSE, TRUE);
+    if (app->log_text[0] != '\0')
+    {
+        textview_writef(pane->view, app->log_text);
+        textview_scroll_caret(pane->view);
+    }
+
+    label_text(title, "Log");
+    button_text(copy, "Copy");
+    button_text(save, "Save Log...");
+    button_text(clear, "Clear");
+    button_OnClick(copy, listener(pane, i_OnLogCopy, LogPane));
+    button_OnClick(save, listener(pane, i_OnLogSave, LogPane));
+    button_OnClick(clear, listener(pane, i_OnLogClear, LogPane));
+
+    layout_label(bar, title, 0, 0);
+    layout_button(bar, copy, 1, 0);
+    layout_button(bar, save, 2, 0);
+    layout_button(bar, clear, 3, 0);
+    layout_hexpand(bar, 0);
+    layout_halign(bar, 0, 0, ekLEFT);
+    layout_hmargin(bar, 1, 4);
+    layout_hmargin(bar, 2, 4);
+
+    layout_layout(box, bar, 0, 0);
+    layout_textview(box, pane->view, 0, 1);
+    layout_vmargin(box, 0, 4);
+    layout_vexpand(box, 1);
+    layout_margin4(box, 0, 12, 12, 12);
+
+    layout_layout(outer, content, 0, 0);
+    layout_layout(outer, box, 0, 1);
+    layout_hexpand(outer, 0);
+    layout_vexpand(outer, 0);
+    layout_show_row(outer, 1, app->show_log);
+    return outer;
+}
+
+static void i_release_log(App *app, const Window *window)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_LOG_PANES; i += 1)
+    {
+        if (app->panes[i].view != NULL && app->panes[i].window == window)
+        {
+            app->panes[i].view = NULL;
+            app->panes[i].window = NULL;
+            app->panes[i].outer = NULL;
+        }
+    }
+}
+
+static real32_t i_log_height(const App *app)
+{
+    return app->show_log == TRUE ? (real32_t)CAL_LOG_HEIGHT : 0;
+}
+
+static void i_account_log(Account *form, const char_t *text)
+{
+    if (form != NULL)
+        i_log(form->app, text);
 }
 
 static void i_account_test_log(const char_t *text, void *context)
@@ -203,7 +413,7 @@ static bool_t i_telegram_app_credentials(App *app, char_t *api_id, const uint32_
     return FALSE;
 }
 
-static void i_set_status(App *app, const char_t *text)
+static void i_show_status(App *app, const char_t *text)
 {
     char_t line[256];
     char_t combined[512];
@@ -236,6 +446,12 @@ static void i_set_status(App *app, const char_t *text)
     }
     bstd_sprintf(combined, sizeof(combined), "%s\n%s", line, text != NULL ? text : "");
     label_text(app->status, combined);
+}
+
+static void i_set_status(App *app, const char_t *text)
+{
+    i_show_status(app, text);
+    i_log(app, text);
 }
 
 static uint32_t i_chat_index(App *app, Chat *chat)
@@ -275,6 +491,7 @@ static void i_remove_chat(App *app, Chat *chat)
     {
         if (app->chats[i] == chat)
         {
+            i_release_log(app, chat->window);
             window_destroy(&chat->window);
             heap_delete(&app->chats[i], Chat);
             return;
@@ -366,11 +583,15 @@ static const char_t *i_status_mark(const cal_status_t status)
 
 static void i_apply_status(App *app, const cal_status_t status, const char_t *text)
 {
+    char_t line[96];
+
     cal_backend_set_status(app->backend, status, text);
     cal_backend_store(app->backend);
     i_rebuild_rows(app);
     i_refresh_table(app);
-    i_set_status(app, text);
+    i_show_status(app, text);
+    bstd_sprintf(line, sizeof(line), "Your status: %s", text);
+    i_log(app, line);
 }
 
 static const CalBuddy *i_row_buddy(App *app, const uint32_t row)
@@ -540,7 +761,7 @@ static void i_open_chat(App *app, const uint32_t index)
     window_origin(chat->window, v2df(260, 180));
     window_OnClose(chat->window, listener(chat, i_OnChatClose, Chat));
 
-    textview_size(chat->text, s2df(760, 420));
+    textview_size(chat->text, s2df(760, 280));
     edit_height(chat->input, 110);
     edit_phtext(chat->input, "Type a message");
     button_text(emotion, "🙂 Emotions");
@@ -570,7 +791,7 @@ static void i_open_chat(App *app, const uint32_t index)
     layout_margin(layout, 12);
 
     panel = panel_create();
-    panel_layout(panel, layout);
+    panel_layout(panel, i_layout_with_log(app, chat->window, layout, 760));
     window_panel(chat->window, panel);
     window_defbutton(chat->window, send);
     window_client_size(chat->window, s2df(880, 620));
@@ -1012,7 +1233,6 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     form.password_label = password_label;
     form.server_label = server_label;
     form.result = result;
-    form.log = NULL;
     bstd_sprintf(form.api_id, sizeof(form.api_id), "%s", "");
     bstd_sprintf(form.api_hash, sizeof(form.api_hash), "%s", "");
     form.is_new = is_new;
@@ -1091,11 +1311,12 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
         layout_vmargin(layout, i, 8);
     layout_margin(layout, 14);
 
-    panel_layout(panel, layout);
+    panel_layout(panel, i_layout_with_log(app, window, layout, 500));
     window_panel(window, panel);
-    window_client_size(window, s2df(560, 440));
+    window_client_size(window, s2df(560, 440 + i_log_height(app)));
     window_defbutton(window, save);
     window_modal(window, parent != NULL ? parent : app->window);
+    i_release_log(app, window);
     window_destroy(&window);
 
     return form.accepted;
@@ -1113,8 +1334,6 @@ static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *s
     Label *status_label = label_create();
     Label *result_label = label_create();
     Label *result = label_create();
-    Label *log_label = label_create();
-    TextView *log = textview_create();
     Edit *name = edit_create();
     Edit *jid = edit_create();
     Edit *password = edit_create();
@@ -1147,7 +1366,6 @@ static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *s
     form.password_label = code_label;
     form.server_label = NULL;
     form.result = result;
-    form.log = log;
     form.is_new = is_new;
     form.accepted = FALSE;
     bstd_sprintf(form.original, sizeof(form.original), "%s",
@@ -1174,13 +1392,8 @@ static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *s
     label_text(name_label, "Account name:");
     label_text(status_label, "Status:");
     label_text(result_label, "Result:");
-    label_text(log_label, "Activity log:");
     label_multiline(result, TRUE);
     label_width(result, 480);
-    textview_size(log, s2df(480, 240));
-    textview_editable(log, FALSE);
-    textview_wrap(log, TRUE);
-    textview_scroll_visible(log, FALSE, TRUE);
     edit_text(name, name_value);
     edit_text(jid, jid_value);
     edit_text(password, password_value);
@@ -1217,8 +1430,6 @@ static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *s
     layout_label(layout, result, 1, 5);
     layout_button(layout, auto_connect, 1, 6);
     layout_layout(layout, buttons, 1, 7);
-    layout_label(layout, log_label, 0, 8);
-    layout_textview(layout, log, 1, 8);
     layout_button(buttons, test, 0, 0);
     layout_button(buttons, save, 1, 0);
     layout_button(buttons, cancel, 2, 0);
@@ -1230,7 +1441,7 @@ static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *s
         layout_vmargin(layout, i, 8);
     layout_margin(layout, 14);
 
-    panel_layout(panel, layout);
+    panel_layout(panel, i_layout_with_log(app, window, layout, 720));
     window_panel(window, panel);
     i_account_log(&form, "Telegram dialog opened.");
     i_account_log(&form, is_new == TRUE
@@ -1240,9 +1451,10 @@ static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *s
                   ? "Bot mode on: bot token login."
                   : "Bot mode off: phone number login.");
     i_account_log(&form, "Click Test Connection, then enter the login code.");
-    window_client_size(window, s2df(780, 900));
+    window_client_size(window, s2df(780, 480 + i_log_height(app)));
     window_defbutton(window, save);
     window_modal(window, parent != NULL ? parent : app->window);
+    i_release_log(app, window);
     window_destroy(&window);
 
     return form.accepted;
@@ -1636,15 +1848,16 @@ static void i_OnManageAccounts(App *app, Event *e)
     layout_vmargin(layout, 1, 8);
     layout_margin(layout, 14);
 
-    panel_layout(panel, layout);
+    panel_layout(panel, i_layout_with_log(app, window, layout, 750));
     window_panel(window, panel);
-    window_client_size(window, s2df(830, 360));
+    window_client_size(window, s2df(830, 360 + i_log_height(app)));
     window_defbutton(window, close);
     window_hotkey(window, ekKEY_SUPR, 0, listener(&form, i_OnManagerDelete, AccountManager));
     window_hotkey(window, ekKEY_BACK, 0, listener(&form, i_OnManagerDelete, AccountManager));
     i_manager_refresh(&form);
 
     window_modal(window, app->window);
+    i_release_log(app, window);
     window_destroy(&window);
 
     unref(e);
@@ -1716,16 +1929,86 @@ static void i_OnAddBuddy(App *app, Event *e)
     layout_vmargin(layout, 1, 8);
     layout_margin(layout, 14);
 
-    panel_layout(panel, layout);
+    panel_layout(panel, i_layout_with_log(app, window, layout, 380));
     window_panel(window, panel);
     window_defbutton(window, ok);
 
     window_modal(window, app->window);
+    i_release_log(app, window);
     window_destroy(&window);
 
     i_rebuild_rows(app);
     i_refresh_table(app);
     i_set_status(app, form.accepted == TRUE ? "Buddy added" : "Buddy not added");
+    unref(e);
+}
+
+static void i_OnShowLog(SettingsForm *form, Event *e)
+{
+    App *app = form->app;
+    uint32_t i;
+
+    app->show_log = button_get_state(form->show_log) == ekGUI_ON ? TRUE : FALSE;
+    label_text(form->result, cal_settings_set_show_log(app->show_log) == TRUE
+                                 ? "Saved." : "Could not save the settings.");
+    i_log(app, app->show_log == TRUE ? "Log shown." : "Log hidden.");
+
+    for (i = 0; i < CAL_MAX_LOG_PANES; i += 1)
+    {
+        if (app->panes[i].view != NULL)
+        {
+            layout_show_row(app->panes[i].outer, 1, app->show_log);
+            layout_update(app->panes[i].outer);
+        }
+    }
+    unref(e);
+}
+
+static void i_OnSettingsClose(SettingsForm *form, Event *e)
+{
+    window_stop_modal(form->window, 1);
+    unref(e);
+}
+
+static void i_OnSettings(App *app, Event *e)
+{
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(1, 3);
+    Button *show_log = button_check();
+    Label *result = label_create();
+    Button *close = button_push();
+    Panel *panel = panel_create();
+    SettingsForm form;
+
+    form.app = app;
+    form.window = window;
+    form.show_log = show_log;
+    form.result = result;
+
+    window_title(window, "Settings");
+    button_text(show_log, "Show the log at the bottom of every window");
+    button_state(show_log, app->show_log == TRUE ? ekGUI_ON : ekGUI_OFF);
+    button_OnClick(show_log, listener(&form, i_OnShowLog, SettingsForm));
+    label_text(result, "");
+    button_text(close, "Close");
+    button_OnClick(close, listener(&form, i_OnSettingsClose, SettingsForm));
+
+    layout_button(layout, show_log, 0, 0);
+    layout_label(layout, result, 0, 1);
+    layout_button(layout, close, 0, 2);
+    layout_halign(layout, 0, 1, ekJUSTIFY);
+    layout_halign(layout, 0, 2, ekRIGHT);
+    layout_hsize(layout, 0, 440);
+    layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 1, 8);
+    layout_margin(layout, 14);
+
+    panel_layout(panel, i_layout_with_log(app, window, layout, 440));
+    window_panel(window, panel);
+    window_defbutton(window, close);
+    window_modal(window, app->window);
+    i_release_log(app, window);
+    window_destroy(&window);
     unref(e);
 }
 
@@ -1835,6 +2118,9 @@ static void i_build_menu(App *app)
     MenuItem *away = menuitem_create();
     MenuItem *busy = menuitem_create();
     MenuItem *offline = menuitem_create();
+    MenuItem *settings = menuitem_create();
+    Menu *settings_sub = menu_create();
+    MenuItem *settings_item = menuitem_create();
     MenuItem *help = menuitem_create();
     Menu *help_sub = menu_create();
     MenuItem *about = menuitem_create();
@@ -1878,6 +2164,13 @@ static void i_build_menu(App *app)
     menuitem_submenu(accounts, &accounts_sub);
     menu_add_item(menu, accounts);
     menu_add_item(menu, status);
+
+    menuitem_text(settings, "Settings");
+    menuitem_text(settings_item, "Settings...");
+    menuitem_OnClick(settings_item, listener(app, i_OnSettings, App));
+    menu_add_item(settings_sub, settings_item);
+    menuitem_submenu(settings, &settings_sub);
+    menu_add_item(menu, settings);
 
     menuitem_text(help, "Help");
     menuitem_text(about, "About Phirap");
@@ -1929,6 +2222,12 @@ App *phirap_create(void)
     app->backend = cal_backend_create();
     app->show_offline = TRUE;
     cal_backend_restore(app->backend);
+    app->show_log = cal_settings_show_log();
+    i_log(app, "Phirap started.");
+    i_log(app, cal_backend_xmpp_available() == TRUE
+              ? "XMPP support: available." : "XMPP support: not in this build.");
+    i_log(app, cal_backend_telegram_available() == TRUE
+              ? "Telegram support: available." : "Telegram support: not in this build.");
 
     app->window = window_create(ekWINDOW_STDRES);
     app->table = tableview_create();
@@ -2035,7 +2334,7 @@ App *phirap_create(void)
     layout_margin(layout, 10);
 
     panel = panel_create();
-    panel_layout(panel, layout);
+    panel_layout(panel, i_layout_with_log(app, app->window, layout, 760));
     window_panel(app->window, panel);
     window_client_size(app->window, s2df(880, 620));
     window_hotkey(app->window, ekKEY_N, ekMKEY_COMMAND, listener(app, i_OnMessage, App));
@@ -2087,10 +2386,30 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
         }
         cal_backend_store(app->backend);
 
-        if (event.text[0] != '\0')
-            i_set_status(app, event.text);
-        else if (event.type == ekCAL_EVENT_MESSAGE)
-            i_set_status(app, "Message received");
+        {
+            const char_t *text = event.text;
+            const CalBuddy *buddy = NULL;
+
+            if (text[0] == '\0' && event.type == ekCAL_EVENT_MESSAGE)
+                text = "Message received";
+            if (event.type != ekCAL_EVENT_CONNECTION)
+                buddy = cal_backend_buddy(app->backend, event.buddy);
+            if (text[0] != '\0')
+            {
+                i_show_status(app, text);
+                if (buddy != NULL)
+                {
+                    char_t line[400];
+
+                    bstd_sprintf(line, sizeof(line), "%s: %s", text, buddy->name);
+                    i_log(app, line);
+                }
+                else
+                {
+                    i_log(app, text);
+                }
+            }
+        }
     }
 
     unref(prtime);

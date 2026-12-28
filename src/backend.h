@@ -113,5 +113,7 @@ bool_t cal_backend_select_account(Backend *backend, const char_t *name);
 bool_t cal_backend_store(const Backend *backend);
 bool_t cal_backend_restore(Backend *backend);
 bool_t cal_backend_poll(Backend *backend, CalEvent *event);
+bool_t cal_settings_show_log(void);
+bool_t cal_settings_set_show_log(const bool_t show);
 
 #endif
