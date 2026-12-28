@@ -5,6 +5,7 @@ option(PHIRAP_ENABLE_XMPP "Build the XMPP backend when libstrophe is available" 
 option(PHIRAP_REQUIRE_XMPP "Fail configuration when libstrophe is missing" OFF)
 option(PHIRAP_ENABLE_TELEGRAM "Build the Telegram backend when TDLib is available" ON)
 option(PHIRAP_REQUIRE_TELEGRAM "Fail configuration when TDLib is missing" OFF)
+option(PHIRAP_ENABLE_WHATSAPP "Build the WhatsApp helper when Go is available" ON)
 
 set(PHIRAP_TELEGRAM_APP_CONFIG "${CMAKE_SOURCE_DIR}/telegram-app.json")
 set(PHIRAP_TELEGRAM_APP_API_ID "")

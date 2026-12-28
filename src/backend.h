@@ -8,7 +8,7 @@
 #define PHIRAP_MESSAGE_EVENT "Message received"
 #define PHIRAP_PHOTO_LABEL "📷 Photo"
 #define PHIRAP_MAX_MESSAGES 1024
-#define PHIRAP_MAX_BUDDIES 512
+#define PHIRAP_MAX_BUDDIES 2048
 #define PHIRAP_MAX_ACCOUNTS 16
 
 typedef enum _cal_status_t
@@ -140,10 +140,27 @@ typedef enum _cal_login_state_t
 typedef struct _backend_t Backend;
 typedef struct _telegram_backend_t CalLogin;
 
+typedef struct _cal_pairing_t
+{
+    struct _whatsapp_backend_t *whatsapp;
+    char_t folder[64];
+    cal_login_state_t state;
+    char_t note[256];
+    char_t jid[128];
+    char_t name[64];
+    char_t *code;
+    uint32_t side;
+    uint32_t version;
+} CalPairing;
+
 Backend *cal_backend_create(void);
 void cal_backend_destroy(Backend **backend);
 bool_t cal_backend_xmpp_available(void);
 bool_t cal_backend_telegram_available(void);
+bool_t cal_backend_whatsapp_available(void);
+CalPairing *cal_backend_pairing_start(void);
+void cal_backend_pairing_poll(CalPairing *pairing);
+void cal_backend_pairing_close(CalPairing **pairing, const bool_t keep);
 bool_t cal_backend_test_connection(const char_t *jid, const char_t *password,
                                    const char_t *server);
 bool_t cal_backend_telegram_configured(void);

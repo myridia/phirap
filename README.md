@@ -76,6 +76,12 @@ vcpkg install libstrophe:x64-windows openssl:x64-windows expat:x64-windows zlib:
 
 Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use `-DPHIRAP_ENABLE_XMPP=OFF` or `-DPHIRAP_ENABLE_TELEGRAM=OFF` to disable that protocol's detection; the app will build but that protocol cannot connect. If a library is missing but you want configuration to fail instead of disabling the backend, pass `-DPHIRAP_REQUIRE_XMPP=ON` or `-DPHIRAP_REQUIRE_TELEGRAM=ON`.
 
+### WhatsApp
+
+WhatsApp support is a small separate program, `phirap-whatsapp`, in the folder `whatsapp/`. It is written in Go with [whatsmeow](https://github.com/tulir/whatsmeow) (MPL-2.0) and is built together with Phirap when Go 1.21 or newer is installed; Go then downloads the newer version it needs by itself. Without Go, Phirap builds as before and WhatsApp stays off. `-DPHIRAP_ENABLE_WHATSAPP=OFF` turns it off on purpose.
+
+WhatsApp has no official interface for programs like this. Accounts can be limited or blocked by WhatsApp, most of all when they write to many strangers. Phirap uses it like a normal linked device and never sends anything by itself. The link data is kept in `~/.config/phirap/whatsapp/` and works like a password: keep it private.
+
 ## Interface
 
 - Narrow buddy list with a status mark and name; the address is in the mouse-over details. A contact with unread messages has a bold name and our dove's head, with a red number from two messages on, and stays in the list even when offline
@@ -86,6 +92,7 @@ Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use
 - Emotions picker with over 1600 pictures in categories and a search box that knows English and German words; name and meaning show on mouse-over, a click adds the picture to the message. The words come from the [Unicode CLDR](https://cldr.unicode.org/) (`LICENSES/Unicode-3.0.txt`). Full colours need an emoji font, on Debian or Ubuntu `fonts-noto-color-emoji`
 - Manage accounts dialog with a table of saved accounts and Add, Edit, Delete and Close buttons
 - Account dialog with protocol selector, name, identity, credentials, optional server, startup auto-connect and Test/Save buttons
+- **WhatsApp**: linked like WhatsApp Web, by scanning a code with the phone (**Accounts → Add Account → WhatsApp**). Text messages with contacts and groups; photos, voice messages and files arrive as one line of text. Messages sent from the phone show too. The phone keeps its notifications and its unread marks
 - Several accounts online at the same time; the mouse-over details show which account a contact belongs to
 - Accounts menu that lists the saved accounts with a tick at every connected one; a click connects or disconnects it, plus **Add Account...** and **Manage Accounts...**
 - Status dropdown below the list: Available, Away, Busy, Offline

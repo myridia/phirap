@@ -42,6 +42,7 @@
 #define CAL_NO_ROW UINT32_MAX
 #define CAL_CHAT_WIDTH 480
 #define CAL_COLUMN_WIDTH 84
+#define CAL_CODE_SIZE 300
 #define CAL_BIRD_LIST 28
 #define CAL_BIRD_TAB 20
 #define CAL_TAB_HEIGHT 36
@@ -74,6 +75,7 @@ typedef struct _settingsform_t SettingsForm;
 typedef struct _protocolform_t ProtocolForm;
 typedef struct _telegramlogin_t TelegramLogin;
 typedef struct _telegramedit_t TelegramEdit;
+typedef struct _whatsapplink_t WhatsappLink;
 typedef struct _emotionform_t EmotionForm;
 typedef struct _photoform_t PhotoForm;
 
@@ -236,6 +238,7 @@ struct _protocolform_t
 {
     Window *window;
     Button *telegram;
+    Button *whatsapp;
     Button *xmpp;
     const char_t *protocol;
 };
@@ -257,6 +260,19 @@ struct _telegramlogin_t
     bool_t started;
     bool_t fixed;
     bool_t accepted;
+};
+
+struct _whatsapplink_t
+{
+    App *app;
+    Window *window;
+    View *view;
+    Label *info;
+    Cell *again;
+    CalPairing *pairing;
+    cal_login_state_t shown;
+    uint32_t version;
+    char_t note[256];
 };
 
 struct _telegramedit_t
@@ -363,6 +379,7 @@ struct _app_t
     S2Df tab_opened;
     real32_t tab_scale;
     TelegramLogin *login_form;
+    WhatsappLink *link_form;
     AccountManager *manager;
     LogPane panes[CAL_MAX_LOG_PANES];
     char_t log_text[CAL_LOG_SIZE];
@@ -1333,7 +1350,7 @@ static void i_seen_text(const App *app, const uint32_t index, const CalBuddy *bu
                                                     cal_backend_buddy_account(app->backend, index));
 
     out[0] = '\0';
-    if (account != NULL && strcmp(i_protocol_name(account->protocol), "Telegram") != 0
+    if (account != NULL && i_protocol_index(account->protocol) == 0
         && cal_backend_buddy_status(app->backend, index) != ekCAL_OFFLINE)
         bstd_sprintf(out, size, "Online");
     else if (buddy->seen == ekCAL_SEEN_ONLINE && buddy->last_seen > (uint64_t)time(NULL))
@@ -3969,21 +3986,28 @@ static void i_OnMessage(App *app, Event *e)
 
 static uint32_t i_protocol_index(const char_t *protocol)
 {
+    static const char_t *names[] = {"telegram", "whatsapp"};
     uint32_t i;
+    uint32_t j;
 
     if (protocol == NULL)
         return 0;
-    for (i = 0; protocol[i] != '\0'; i += 1)
+    for (j = 0; j < 2; j += 1)
     {
-        if (tolower((unsigned char)protocol[i]) != "telegram"[i])
-            return 0;
+        for (i = 0; protocol[i] != '\0' && tolower((unsigned char)protocol[i]) == names[j][i]; i += 1)
+        {
+        }
+        if (protocol[i] == '\0' && names[j][i] == '\0')
+            return j + 1;
     }
-    return i == 8 ? 1 : 0;
+    return 0;
 }
 
 static const char_t *i_protocol_name(const char_t *protocol)
 {
-    return i_protocol_index(protocol) == 1 ? "Telegram" : "XMPP";
+    static const char_t *names[] = {"XMPP", "Telegram", "WhatsApp"};
+
+    return names[i_protocol_index(protocol)];
 }
 
 static void i_OnTest(Account *form, Event *e)
@@ -4618,6 +4642,219 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
     return form.accepted;
 }
 
+static void i_OnCodeDraw(WhatsappLink *form, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    const CalPairing *pairing = form->pairing;
+    real32_t cell;
+    real32_t left;
+    real32_t top;
+    uint32_t row;
+
+    draw_fill_color(p->ctx, color_rgb(255, 255, 255));
+    draw_rect(p->ctx, ekFILL, 0, 0, p->width, p->height);
+    if (pairing == NULL || pairing->state != ekCAL_LOGIN_CODE || pairing->code == NULL
+        || pairing->side == 0)
+        return;
+    cell = (real32_t)(uint32_t)((p->width < p->height ? p->width : p->height)
+                                / (real32_t)pairing->side);
+    if (cell < 1)
+        cell = 1;
+    left = (real32_t)(uint32_t)((p->width - cell * (real32_t)pairing->side) / 2);
+    top = (real32_t)(uint32_t)((p->height - cell * (real32_t)pairing->side) / 2);
+    draw_antialias(p->ctx, FALSE);
+    draw_fill_color(p->ctx, color_rgb(0, 0, 0));
+    for (row = 0; row < pairing->side; row += 1)
+    {
+        const char_t *bits = pairing->code + row * pairing->side;
+        uint32_t col = 0;
+
+        while (col < pairing->side)
+        {
+            uint32_t end = col;
+
+            while (end < pairing->side && bits[end] == '1')
+                end += 1;
+            if (end > col)
+                draw_rect(p->ctx, ekFILL, left + (real32_t)col * cell, top + (real32_t)row * cell,
+                          (real32_t)(end - col) * cell, cell);
+            col = end + 1;
+        }
+    }
+    draw_antialias(p->ctx, TRUE);
+}
+
+static void i_link_show(WhatsappLink *form)
+{
+    const cal_login_state_t state = form->pairing->state;
+
+    form->shown = state;
+    form->version = form->pairing->version;
+    bstd_sprintf(form->note, sizeof(form->note), "%s", form->pairing->note);
+    if (state == ekCAL_LOGIN_CODE)
+        label_text(form->info, "1. Open WhatsApp on your phone.\n"
+                               "2. Open Settings, then Linked devices.\n"
+                               "3. Tap \"Link a device\" and point the phone at this code.");
+    else
+        label_text(form->info, form->note);
+    cell_enabled(form->again, state == ekCAL_LOGIN_FAILED ? TRUE : FALSE);
+    view_update(form->view);
+}
+
+static void i_link_poll(WhatsappLink *form)
+{
+    cal_backend_pairing_poll(form->pairing);
+    if (form->pairing->state == form->shown && form->pairing->version == form->version
+        && strcmp(form->pairing->note, form->note) == 0)
+        return;
+    if (form->pairing->state != form->shown && form->pairing->note[0] != '\0')
+        i_log(form->app, form->pairing->note);
+    i_link_show(form);
+    if (form->pairing->state == ekCAL_LOGIN_READY)
+        window_stop_modal(form->window, 1);
+}
+
+static void i_OnLinkAgain(WhatsappLink *form, Event *e)
+{
+    cal_backend_pairing_close(&form->pairing, FALSE);
+    form->pairing = cal_backend_pairing_start();
+    i_link_show(form);
+    unref(e);
+}
+
+static void i_OnLinkCancel(WhatsappLink *form, Event *e)
+{
+    window_stop_modal(form->window, 0);
+    unref(e);
+}
+
+static bool_t i_save_whatsapp_account(App *app, const CalPairing *pairing)
+{
+    const uint32_t count = cal_backend_account_count(app->backend);
+    CalAccount account;
+    uint32_t index;
+    uint32_t n;
+
+    for (index = 0; index < count; index += 1)
+    {
+        const CalAccount *saved = cal_backend_account(app->backend, index);
+
+        if (i_protocol_index(saved->protocol) == 2 && strcmp(saved->jid, pairing->jid) == 0)
+        {
+            account = *saved;
+            bstd_sprintf(account.server, sizeof(account.server), "%s", pairing->folder);
+            if (cal_backend_account_update(app->backend, index, &account) == FALSE)
+                return FALSE;
+            i_connect_account(app, index);
+            return TRUE;
+        }
+    }
+
+    memset(&account, 0, sizeof(account));
+    account.name[0] = '+';
+    for (n = 0; pairing->jid[n] >= '0' && pairing->jid[n] <= '9' && n + 2 < sizeof(account.name); n += 1)
+        account.name[n + 1] = pairing->jid[n];
+    bstd_sprintf(account.protocol, sizeof(account.protocol), "%s", "WhatsApp");
+    bstd_sprintf(account.jid, sizeof(account.jid), "%s", pairing->jid);
+    bstd_sprintf(account.server, sizeof(account.server), "%s", pairing->folder);
+    account.auto_connect = TRUE;
+    index = cal_backend_account_add(app->backend, &account);
+    if (index == PHIRAP_MAX_ACCOUNTS)
+        return FALSE;
+    i_connect_account(app, index);
+    return TRUE;
+}
+
+static bool_t i_whatsapp_link(App *app, Window *parent)
+{
+    Window *window;
+    Layout *layout;
+    Layout *buttons;
+    Button *again;
+    Button *cancel;
+    Panel *panel;
+    CalPairing *pairing;
+    WhatsappLink form;
+    bool_t linked;
+
+    if (cal_backend_whatsapp_available() == FALSE)
+    {
+        i_set_status(app, "WhatsApp support is not available in this build. It needs Go when building.");
+        return FALSE;
+    }
+
+    window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    layout = layout_create(1, 3);
+    buttons = layout_create(2, 1);
+    again = i_new_button();
+    cancel = i_new_button();
+    panel = panel_create();
+    memset(&form, 0, sizeof(form));
+    form.app = app;
+    form.window = window;
+    form.view = view_create();
+    form.info = i_new_label();
+
+    window_title(window, "Link WhatsApp");
+    label_multiline(form.info, TRUE);
+    label_width(form.info, 380 * i_scale);
+    view_size(form.view, s2df(CAL_CODE_SIZE * i_scale, CAL_CODE_SIZE * i_scale));
+    view_OnDraw(form.view, listener(&form, i_OnCodeDraw, WhatsappLink));
+    button_text(again, "Try Again");
+    button_text(cancel, "Cancel");
+    button_width(again, 110 * i_scale);
+    button_width(cancel, 90 * i_scale);
+    button_OnClick(again, listener(&form, i_OnLinkAgain, WhatsappLink));
+    button_OnClick(cancel, listener(&form, i_OnLinkCancel, WhatsappLink));
+
+    layout_label(layout, form.info, 0, 0);
+    layout_view(layout, form.view, 0, 1);
+    layout_button(buttons, again, 0, 0);
+    layout_button(buttons, cancel, 1, 0);
+    form.again = layout_cell(buttons, 0, 0);
+    layout_hmargin(buttons, 0, 6);
+    layout_layout(layout, buttons, 0, 2);
+    layout_halign(layout, 0, 0, ekJUSTIFY);
+    layout_halign(layout, 0, 1, ekCENTER);
+    layout_halign(layout, 0, 2, ekRIGHT);
+    layout_vsize(layout, 0, 72 * i_scale);
+    layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 1, 12);
+    layout_margin(layout, 14);
+
+    panel_layout(panel, i_layout_with_log(app, window, layout, 400));
+    window_panel(window, panel);
+    form.pairing = cal_backend_pairing_start();
+    i_link_show(&form);
+    i_log(app, "WhatsApp link window opened.");
+
+    app->link_form = &form;
+    window_modal(window, parent != NULL ? parent : app->window);
+    app->link_form = NULL;
+    pairing = form.pairing;
+    form.pairing = NULL;
+    i_release_log(app, window);
+    window_destroy(&window);
+
+    linked = pairing->state == ekCAL_LOGIN_READY ? TRUE : FALSE;
+    if (linked == TRUE)
+    {
+        CalPairing copy = *pairing;
+
+        cal_backend_pairing_close(&pairing, TRUE);
+        linked = i_save_whatsapp_account(app, &copy);
+        if (linked == FALSE)
+            i_set_status(app, "The phone was linked, but the account could not be saved. "
+                              "Remove Phirap under Linked devices on the phone.");
+    }
+    else
+    {
+        cal_backend_pairing_close(&pairing, FALSE);
+        i_log(app, "WhatsApp was not linked.");
+    }
+    return linked;
+}
+
 static void i_OnTelegramEditSave(TelegramEdit *form, Event *e)
 {
     App *app = form->app;
@@ -4654,9 +4891,10 @@ static void i_OnTelegramEditCancel(TelegramEdit *form, Event *e)
     unref(e);
 }
 
-static bool_t i_edit_telegram(App *app, Window *parent, const uint32_t index)
+static bool_t i_edit_linked_account(App *app, Window *parent, const uint32_t index)
 {
     const CalAccount *account = cal_backend_account(app->backend, index);
+    const bool_t whatsapp = i_protocol_index(account->protocol) == 2 ? TRUE : FALSE;
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(2, 4);
     Layout *buttons = layout_create(3, 1);
@@ -4675,14 +4913,14 @@ static bool_t i_edit_telegram(App *app, Window *parent, const uint32_t index)
     form.auto_connect = i_new_check();
     form.result = i_new_label();
 
-    window_title(window, "Edit Telegram account");
+    window_title(window, whatsapp == TRUE ? "Edit WhatsApp account" : "Edit Telegram account");
     label_text(name_label, "Name:");
     edit_text(form.name, account->name);
     edit_width(form.name, 340 * i_scale);
     button_text(form.auto_connect, "Connect automatically on startup");
     button_state(form.auto_connect, account->auto_connect == TRUE ? ekGUI_ON : ekGUI_OFF);
     label_text(form.result, "");
-    button_text(login, "Log In Again...");
+    button_text(login, whatsapp == TRUE ? "Link Again..." : "Log In Again...");
     button_text(save, "Save");
     button_text(cancel, "Cancel");
     button_OnClick(login, listener(&form, i_OnTelegramEditLogin, TelegramEdit));
@@ -4714,7 +4952,7 @@ static bool_t i_edit_telegram(App *app, Window *parent, const uint32_t index)
     window_destroy(&window);
 
     if (form.login_again == TRUE)
-        return i_telegram_login(app, parent, index);
+        return whatsapp == TRUE ? i_whatsapp_link(app, parent) : i_telegram_login(app, parent, index);
     return form.accepted;
 }
 
@@ -4724,6 +4962,8 @@ static void i_OnProtocolChoice(ProtocolForm *form, Event *e)
 
     if (sender == form->telegram)
         form->protocol = "Telegram";
+    else if (sender == form->whatsapp)
+        form->protocol = "WhatsApp";
     else if (sender == form->xmpp)
         form->protocol = "XMPP";
     window_stop_modal(form->window, 1);
@@ -4733,11 +4973,13 @@ static void i_OnProtocolChoice(ProtocolForm *form, Event *e)
 static bool_t i_add_account(App *app, Window *parent)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
-    Layout *layout = layout_create(2, 4);
+    Layout *layout = layout_create(2, 5);
     Label *question = i_new_label();
     Label *telegram_text = i_new_label();
+    Label *whatsapp_text = i_new_label();
     Label *xmpp_text = i_new_label();
     Button *telegram = i_new_button();
+    Button *whatsapp = i_new_button();
     Button *xmpp = i_new_button();
     Button *cancel = i_new_button();
     Panel *panel = panel_create();
@@ -4746,33 +4988,41 @@ static bool_t i_add_account(App *app, Window *parent)
 
     form.window = window;
     form.telegram = telegram;
+    form.whatsapp = whatsapp;
     form.xmpp = xmpp;
     form.protocol = NULL;
 
     window_title(window, "Add account");
     label_text(question, "Add:");
     label_text(telegram_text, "Log in with your phone number");
+    label_text(whatsapp_text, "Scan a code with your phone");
     label_text(xmpp_text, "Log in with your chat address, like name@server.com");
     button_text(telegram, "Telegram");
+    button_text(whatsapp, "WhatsApp");
     button_text(xmpp, "XMPP");
     button_text(cancel, "Cancel");
     button_width(telegram, 110 * i_scale);
+    button_width(whatsapp, 110 * i_scale);
     button_width(xmpp, 110 * i_scale);
     button_OnClick(telegram, listener(&form, i_OnProtocolChoice, ProtocolForm));
+    button_OnClick(whatsapp, listener(&form, i_OnProtocolChoice, ProtocolForm));
     button_OnClick(xmpp, listener(&form, i_OnProtocolChoice, ProtocolForm));
     button_OnClick(cancel, listener(&form, i_OnProtocolChoice, ProtocolForm));
 
     layout_label(layout, question, 0, 0);
     layout_button(layout, telegram, 0, 1);
     layout_label(layout, telegram_text, 1, 1);
-    layout_button(layout, xmpp, 0, 2);
-    layout_label(layout, xmpp_text, 1, 2);
-    layout_button(layout, cancel, 1, 3);
-    layout_halign(layout, 1, 3, ekRIGHT);
+    layout_button(layout, whatsapp, 0, 2);
+    layout_label(layout, whatsapp_text, 1, 2);
+    layout_button(layout, xmpp, 0, 3);
+    layout_label(layout, xmpp_text, 1, 3);
+    layout_button(layout, cancel, 1, 4);
+    layout_halign(layout, 1, 4, ekRIGHT);
     layout_hmargin(layout, 0, 10);
     layout_vmargin(layout, 0, 8);
     layout_vmargin(layout, 1, 8);
-    layout_vmargin(layout, 2, 14);
+    layout_vmargin(layout, 2, 8);
+    layout_vmargin(layout, 3, 14);
     layout_margin(layout, 14);
 
     panel_layout(panel, i_layout_with_log(app, window, layout, 440));
@@ -4785,6 +5035,8 @@ static bool_t i_add_account(App *app, Window *parent)
     {
         if (i_protocol_index(form.protocol) == 1)
             added = i_telegram_login(app, parent, PHIRAP_MAX_ACCOUNTS);
+        else if (i_protocol_index(form.protocol) == 2)
+            added = i_whatsapp_link(app, parent);
         else
             added = i_open_xmpp_form(app, parent, PHIRAP_MAX_ACCOUNTS);
     }
@@ -4988,8 +5240,8 @@ static void i_OnManagerEdit(AccountManager *form, Event *e)
         const CalAccount *account = cal_backend_account(form->app->backend, row);
 
         i_manager_focus_row(form, row);
-        if (i_protocol_index(account->protocol) == 1)
-            accepted = i_edit_telegram(form->app, form->window, row);
+        if (i_protocol_index(account->protocol) != 0)
+            accepted = i_edit_linked_account(form->app, form->window, row);
         else
             accepted = i_open_xmpp_form(form->app, form->window, row);
         if (accepted == TRUE)
@@ -6013,6 +6265,8 @@ App *phirap_create(void)
               ? "XMPP support: available." : "XMPP support: not in this build.");
     i_log(app, cal_backend_telegram_available() == TRUE
               ? "Telegram support: available." : "Telegram support: not in this build.");
+    i_log(app, cal_backend_whatsapp_available() == TRUE
+              ? "WhatsApp support: available." : "WhatsApp support: not in this build.");
 
     app->window = window_create(ekWINDOW_STDRES);
     app->list = view_custom(TRUE, TRUE);
@@ -6197,6 +6451,8 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
 
     if (app->login_form != NULL)
         i_login_poll(app->login_form);
+    if (app->link_form != NULL)
+        i_link_poll(app->link_form);
 
     while (cal_backend_poll(app->backend, &event) == TRUE)
     {

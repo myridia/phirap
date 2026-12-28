@@ -3,8 +3,10 @@
 
 #include "xmpp.h"
 #include "telegram.h"
+#include "whatsapp.h"
 
 #include <nappgui.h>
+#include <core/coreall.h>
 #include <osbs/osbsall.h>
 #include <sewer/bstd.h>
 
@@ -47,6 +49,7 @@ typedef struct _session_t
     CalAccount account;
     XmppBackend *xmpp;
     TelegramBackend *telegram;
+    WhatsappBackend *whatsapp;
     char_t note[256];
     bool_t wanted;
     bool_t paused;
@@ -280,22 +283,32 @@ static bool_t i_same_handle(const char_t *left, const char_t *right)
     return left[i] == '\0' && right[i] == '\0';
 }
 
-static bool_t i_is_telegram(const char_t *protocol)
+static bool_t i_is_protocol(const char_t *protocol, const char_t *name)
 {
-    uint32_t i;
-
     if (protocol == NULL)
         return FALSE;
-    for (i = 0; protocol[i] != '\0'; i += 1)
+    for (; *protocol != '\0' && *name != '\0'; protocol += 1, name += 1)
     {
-        if (tolower((unsigned char)protocol[i]) != "telegram"[i])
+        if (tolower((unsigned char)*protocol) != *name)
             return FALSE;
     }
-    return i == 8;
+    return *protocol == '\0' && *name == '\0' ? TRUE : FALSE;
+}
+
+static bool_t i_is_telegram(const char_t *protocol)
+{
+    return i_is_protocol(protocol, "telegram");
+}
+
+static bool_t i_is_whatsapp(const char_t *protocol)
+{
+    return i_is_protocol(protocol, "whatsapp");
 }
 
 static const char_t *i_protocol_name(const char_t *protocol)
 {
+    if (i_is_whatsapp(protocol) == TRUE)
+        return "WhatsApp";
     return i_is_telegram(protocol) == TRUE ? "Telegram" : "XMPP";
 }
 
@@ -303,12 +316,8 @@ static void i_normalize_account(CalAccount *account)
 {
     if (account == NULL)
         return;
-    if (account->protocol[0] == '\0')
-        bstd_sprintf(account->protocol, sizeof(account->protocol), "%s", "XMPP");
-    else if (i_is_telegram(account->protocol) == TRUE)
-        bstd_sprintf(account->protocol, sizeof(account->protocol), "%s", "Telegram");
-    else
-        bstd_sprintf(account->protocol, sizeof(account->protocol), "%s", "XMPP");
+    bstd_sprintf(account->protocol, sizeof(account->protocol), "%s",
+                 i_protocol_name(account->protocol));
 }
 
 static uint32_t i_find_buddy(const Backend *backend, const uint32_t account,
@@ -573,6 +582,71 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
         cal_text_free(&event.body);
         cal_text_free(&event.marks);
         cal_text_free(&event.remote);
+    }
+}
+
+static void i_poll_whatsapp_events(Backend *backend, Session *session)
+{
+    CalWhatsappEvent event;
+
+    while (cal_whatsapp_pop_event(session->whatsapp, &event) == TRUE)
+    {
+        if (event.type == ekCAL_WA_EVENT_CONTACT)
+        {
+            const uint32_t index = i_contact(backend, session, event.name, event.jid,
+                                             ekCAL_AVAILABLE, "");
+
+            if (index < PHIRAP_MAX_BUDDIES)
+            {
+                CalBuddy *buddy = &backend->buddies[index];
+
+                if (event.name[0] != '\0')
+                    bstd_sprintf(buddy->name, sizeof(buddy->name), "%s", event.name);
+                session->dirty = TRUE;
+                if (backend->event_head == backend->event_tail)
+                    i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+            }
+        }
+        else if (event.type == ekCAL_WA_EVENT_MESSAGE)
+        {
+            const uint32_t index = i_contact(backend, session, event.name, event.jid,
+                                             ekCAL_AVAILABLE, "");
+
+            if (index < PHIRAP_MAX_BUDDIES)
+            {
+                CalBuddy *buddy = &backend->buddies[index];
+                const uint64_t last_chat = buddy->last_chat;
+                CalMessage *message = i_add_message(backend, index, event.own, event.body, NULL);
+
+                if (message != NULL && event.when > 0)
+                {
+                    const time_t when = (time_t)event.when;
+                    const struct tm *local = localtime(&when);
+
+                    if (local != NULL)
+                        bstd_sprintf(message->time, sizeof(message->time), "%02d:%02d",
+                                     local->tm_hour, local->tm_min);
+                    buddy->last_chat = event.when > last_chat ? event.when : last_chat;
+                }
+                if (event.own == TRUE)
+                    i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+                else
+                    i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, PHIRAP_MESSAGE_EVENT);
+            }
+        }
+        else if (event.type == ekCAL_WA_EVENT_UNDELIVERED)
+        {
+            const uint32_t index = i_find_buddy(backend, session->id, event.jid);
+
+            if (index < PHIRAP_MAX_BUDDIES)
+                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE,
+                             "WhatsApp could not deliver a message");
+        }
+        else if (event.type == ekCAL_WA_EVENT_CONNECTION || event.type == ekCAL_WA_EVENT_FAILED)
+        {
+            i_connection_changed(backend, session, event.text);
+        }
+        cal_text_free(&event.body);
     }
 }
 
@@ -892,16 +966,17 @@ static bool_t i_state_path(char_t *out, const uint32_t size, const char_t *marke
     if (i_config_dir(dir, sizeof(dir)) == FALSE)
         return FALSE;
     i_safe_marker(safe, sizeof(safe), marker);
-    prefix = i_is_telegram(protocol) == TRUE ? "telegram" : "xmpp";
+    prefix = i_is_whatsapp(protocol) == TRUE ? "whatsapp"
+             : i_is_telegram(protocol) == TRUE ? "telegram" : "xmpp";
 #if defined(_WIN32)
     if (safe[0] == '\0'
-        || strcmp(safe, i_is_telegram(protocol) == TRUE ? "Telegram" : "XMPP") == 0)
+        || strcmp(safe, i_protocol_name(protocol)) == 0)
         bstd_sprintf(out, size, "%s\\state-%s.txt", dir, prefix);
     else
         bstd_sprintf(out, size, "%s\\state-%s-%s.txt", dir, prefix, safe);
 #else
     if (safe[0] == '\0'
-        || strcmp(safe, i_is_telegram(protocol) == TRUE ? "Telegram" : "XMPP") == 0)
+        || strcmp(safe, i_protocol_name(protocol)) == 0)
         bstd_sprintf(out, size, "%s/state-%s.txt", dir, prefix);
     else
         bstd_sprintf(out, size, "%s/state-%s-%s.txt", dir, prefix, safe);
@@ -1679,6 +1754,40 @@ static bool_t i_store_session(const Backend *backend, const Session *session)
     return fclose(file) == 0 ? TRUE : FALSE;
 }
 
+static bool_t i_whatsapp_folder(const char_t *name, char_t *out, const uint32_t size)
+{
+    char_t dir[1024];
+    const char_t *p;
+
+    if (strncmp(name, "wa-", 3) != 0 || name[3] == '\0')
+        return FALSE;
+    for (p = name + 3; *p != '\0'; p += 1)
+    {
+        if (isalnum((unsigned char)*p) == 0 && *p != '-')
+            return FALSE;
+    }
+    if (i_config_dir(dir, sizeof(dir)) == FALSE || strlen(dir) + strlen(name) + 12 > size)
+        return FALSE;
+#if defined(_WIN32)
+    bstd_sprintf(out, size, "%s\\whatsapp", dir);
+    CAL_CREATE_DIR(out);
+    bstd_sprintf(out, size, "%s\\whatsapp\\%s", dir, name);
+#else
+    bstd_sprintf(out, size, "%s/whatsapp", dir);
+    CAL_CREATE_DIR(out);
+    bstd_sprintf(out, size, "%s/whatsapp/%s", dir, name);
+#endif
+    return TRUE;
+}
+
+static void i_remove_whatsapp_folder(const char_t *name)
+{
+    char_t path[1200];
+
+    if (i_whatsapp_folder(name, path, sizeof(path)) == TRUE && hfile_dir(path) == TRUE)
+        hfile_dir_destroy(path, NULL);
+}
+
 static char_t *i_message_field(const char_t *line, const uint32_t index)
 {
     const char_t *p = line;
@@ -1843,6 +1952,8 @@ static bool_t i_session_online(const Session *session)
         return FALSE;
     if (i_is_telegram(session->account.protocol) == TRUE)
         return session->telegram != NULL ? cal_telegram_is_connected(session->telegram) : FALSE;
+    if (i_is_whatsapp(session->account.protocol) == TRUE)
+        return cal_whatsapp_is_connected(session->whatsapp);
     return session->xmpp != NULL ? cal_xmpp_is_connected(session->xmpp) : FALSE;
 }
 
@@ -1853,6 +1964,7 @@ static void i_session_stop(Session *session)
         cal_xmpp_disconnect(session->xmpp);
     if (session->telegram != NULL)
         cal_telegram_disconnect(session->telegram);
+    cal_whatsapp_disconnect(session->whatsapp);
     bstd_sprintf(session->note, sizeof(session->note), "%s", "Off");
 }
 
@@ -1863,6 +1975,7 @@ static void i_session_close(Session *session)
         cal_xmpp_destroy(&session->xmpp);
     if (session->telegram != NULL)
         cal_telegram_destroy(&session->telegram);
+    cal_whatsapp_destroy(&session->whatsapp);
 }
 
 static bool_t i_session_fail(Session *session, const char_t *note)
@@ -1897,6 +2010,19 @@ static bool_t i_session_connect(const Backend *backend, Session *session)
         if (cal_telegram_connect(session->telegram, account->jid, account->password,
                                  api_id, api_hash) == FALSE)
             return i_session_fail(session, "Telegram connection could not start");
+    }
+    else if (i_is_whatsapp(account->protocol) == TRUE)
+    {
+        char_t folder[1200];
+
+        if (cal_whatsapp_available() == FALSE)
+            return i_session_fail(session, "WhatsApp support is not available in this build");
+        if (i_whatsapp_folder(account->server, folder, sizeof(folder)) == FALSE)
+            return i_session_fail(session, "This account has to be linked again");
+        if (session->whatsapp == NULL)
+            session->whatsapp = cal_whatsapp_create();
+        if (cal_whatsapp_connect(session->whatsapp, folder, FALSE) == FALSE)
+            return i_session_fail(session, "WhatsApp connection could not start");
     }
     else
     {
@@ -1963,6 +2089,89 @@ bool_t cal_backend_xmpp_available(void)
 bool_t cal_backend_telegram_available(void)
 {
     return cal_telegram_available();
+}
+
+bool_t cal_backend_whatsapp_available(void)
+{
+    return cal_whatsapp_available();
+}
+
+CalPairing *cal_backend_pairing_start(void)
+{
+    static uint32_t number = 0;
+    CalPairing *pairing = heap_new0(CalPairing);
+    char_t folder[1200];
+
+    number += 1;
+    bstd_sprintf(pairing->folder, sizeof(pairing->folder), "wa-%08x-%u",
+                 (unsigned int)time(NULL), (unsigned int)number);
+    pairing->state = ekCAL_LOGIN_WAITING;
+    bstd_sprintf(pairing->note, sizeof(pairing->note), "%s", "Contacting WhatsApp...");
+    pairing->whatsapp = cal_whatsapp_create();
+    if (i_whatsapp_folder(pairing->folder, folder, sizeof(folder)) == FALSE
+        || cal_whatsapp_connect(pairing->whatsapp, folder, TRUE) == FALSE)
+    {
+        pairing->state = ekCAL_LOGIN_FAILED;
+        bstd_sprintf(pairing->note, sizeof(pairing->note), "%s", "The WhatsApp part of Phirap could not start.");
+    }
+    return pairing;
+}
+
+void cal_backend_pairing_poll(CalPairing *pairing)
+{
+    CalWhatsappEvent event;
+
+    if (pairing == NULL)
+        return;
+    while (cal_whatsapp_pop_event(pairing->whatsapp, &event) == TRUE)
+    {
+        if (pairing->state == ekCAL_LOGIN_READY || pairing->state == ekCAL_LOGIN_FAILED)
+        {
+            cal_text_free(&event.body);
+            continue;
+        }
+        if (event.type == ekCAL_WA_EVENT_CODE)
+        {
+            cal_text_free(&pairing->code);
+            pairing->code = event.body;
+            event.body = NULL;
+            pairing->side = event.side;
+            pairing->version += 1;
+            pairing->state = ekCAL_LOGIN_CODE;
+            pairing->note[0] = '\0';
+        }
+        else if (event.type == ekCAL_WA_EVENT_CONNECTION)
+        {
+            pairing->state = ekCAL_LOGIN_WAITING;
+            bstd_sprintf(pairing->note, sizeof(pairing->note), "%s", event.text);
+        }
+        else if (event.type == ekCAL_WA_EVENT_READY)
+        {
+            pairing->state = ekCAL_LOGIN_READY;
+            bstd_sprintf(pairing->note, sizeof(pairing->note), "%s", "Phone linked.");
+            bstd_sprintf(pairing->jid, sizeof(pairing->jid), "%s", event.jid);
+            bstd_sprintf(pairing->name, sizeof(pairing->name), "%s", event.name);
+        }
+        else if (event.type == ekCAL_WA_EVENT_FAILED)
+        {
+            pairing->state = ekCAL_LOGIN_FAILED;
+            bstd_sprintf(pairing->note, sizeof(pairing->note), "%s", event.text);
+        }
+        cal_text_free(&event.body);
+    }
+}
+
+void cal_backend_pairing_close(CalPairing **pairing, const bool_t keep)
+{
+    if (pairing == NULL || *pairing == NULL)
+        return;
+    if (keep == FALSE && (*pairing)->state == ekCAL_LOGIN_READY)
+        cal_whatsapp_logout((*pairing)->whatsapp);
+    cal_whatsapp_destroy(&(*pairing)->whatsapp);
+    if (keep == FALSE)
+        i_remove_whatsapp_folder((*pairing)->folder);
+    cal_text_free(&(*pairing)->code);
+    heap_delete(pairing, CalPairing);
 }
 
 bool_t cal_backend_test_connection(const char_t *jid, const char_t *password,
@@ -2103,6 +2312,8 @@ bool_t cal_backend_add_buddy(Backend *backend, const uint32_t account, const cha
 {
     Session *session;
     bool_t telegram;
+    bool_t whatsapp;
+    char_t address[128];
 
     if (backend == NULL || account >= backend->nsessions || name == NULL || name[0] == '\0')
         return FALSE;
@@ -2111,6 +2322,21 @@ bool_t cal_backend_add_buddy(Backend *backend, const uint32_t account, const cha
     if (backend->count >= CAL_MAX_BUDDIES)
         return FALSE;
     session = &backend->sessions[account];
+    whatsapp = i_is_whatsapp(session->account.protocol);
+    if (whatsapp == TRUE && strchr(handle, '@') == NULL)
+    {
+        uint32_t n = 0;
+
+        for (; *handle != '\0' && n < 20; handle += 1)
+        {
+            if (*handle >= '0' && *handle <= '9')
+                address[n++] = *handle;
+        }
+        if (n < 7)
+            return FALSE;
+        bstd_sprintf(address + n, sizeof(address) - n, "%s", "@s.whatsapp.net");
+        handle = address;
+    }
     if (i_session_online(session) == FALSE
         || i_find_buddy(backend, session->id, handle) != PHIRAP_MAX_BUDDIES)
         return FALSE;
@@ -2121,12 +2347,12 @@ bool_t cal_backend_add_buddy(Backend *backend, const uint32_t account, const cha
         if (cal_telegram_add_buddy(session->telegram, handle, name) == FALSE)
             return FALSE;
     }
-    else if (cal_xmpp_add_buddy(session->xmpp, handle, name) == FALSE)
+    else if (whatsapp == FALSE && cal_xmpp_add_buddy(session->xmpp, handle, name) == FALSE)
     {
         return FALSE;
     }
     i_init_buddy(&backend->buddies[backend->count], session->id, name, handle, ekCAL_AVAILABLE,
-                 telegram == TRUE ? "Telegram chat" : "XMPP buddy");
+                 whatsapp == TRUE ? "" : telegram == TRUE ? "Telegram chat" : "XMPP buddy");
     backend->count += 1;
     session->dirty = TRUE;
     return TRUE;
@@ -2148,6 +2374,11 @@ bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *te
     if (i_is_telegram(session->account.protocol) == TRUE)
     {
         if (cal_telegram_send(session->telegram, buddy->handle, text) == FALSE)
+            return FALSE;
+    }
+    else if (i_is_whatsapp(session->account.protocol) == TRUE)
+    {
+        if (cal_whatsapp_send(session->whatsapp, buddy->handle, text) == FALSE)
             return FALSE;
     }
     else if (cal_xmpp_send(session->xmpp, buddy->handle, text) == FALSE)
@@ -2450,7 +2681,7 @@ bool_t cal_backend_account_update(Backend *backend, const uint32_t index,
     }
 
     if (i_same_handle(before.jid, copy.jid) == FALSE
-        || i_is_telegram(before.protocol) != i_is_telegram(copy.protocol))
+        || strcmp(i_protocol_name(before.protocol), i_protocol_name(copy.protocol)) != 0)
     {
         i_session_close(session);
         i_remove_buddies(backend, session->id);
@@ -2464,6 +2695,11 @@ bool_t cal_backend_account_update(Backend *backend, const uint32_t index,
             && i_state_path(to, sizeof(to), copy.name, copy.protocol) == TRUE
             && i_file_exists(from) == TRUE && i_file_exists(to) == FALSE)
             bfile_rename(from, to, NULL);
+    }
+    if (i_is_whatsapp(before.protocol) == TRUE && strcmp(before.server, copy.server) != 0)
+    {
+        i_session_close(session);
+        i_remove_whatsapp_folder(before.server);
     }
     session->dirty = TRUE;
     return TRUE;
@@ -2491,6 +2727,13 @@ bool_t cal_backend_account_delete(Backend *backend, const uint32_t index)
     session = &backend->sessions[index];
     if (session->dirty == TRUE)
         i_store_session(backend, session);
+    if (i_is_whatsapp(session->account.protocol) == TRUE)
+    {
+        if (i_session_online(session) == TRUE)
+            cal_whatsapp_logout(session->whatsapp);
+        i_session_close(session);
+        i_remove_whatsapp_folder(session->account.server);
+    }
     i_session_close(session);
     i_remove_buddies(backend, session->id);
     for (i = index; i + 1 < backend->nsessions; i += 1)
@@ -2514,6 +2757,8 @@ bool_t cal_backend_poll(Backend *backend, CalEvent *event)
 
         if (session->telegram != NULL)
             i_poll_telegram_events(backend, session);
+        if (session->whatsapp != NULL)
+            i_poll_whatsapp_events(backend, session);
         if (session->xmpp != NULL)
             i_poll_xmpp_events(backend, session);
     }

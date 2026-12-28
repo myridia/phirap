@@ -27,6 +27,7 @@ Implemented:
 - Contacts menu: online-only/all buddies.
 - About dialog and platform-style menus.
 - XMPP backend with buddies, presence and sent messages through libstrophe.
+- WhatsApp through the Go helper `phirap-whatsapp` (whatsmeow): link by code, contacts, groups, text messages. Next for WhatsApp: photos, videos and files both ways, voice messages, contact photos, the helper in the GitHub releases. After that: Nostr.
 - Linux, macOS and Windows GitHub Actions workflows with release uploads.
 - README logo, `AGENTS.md`, build scripts, `ask.sh` and project-map entry.
 - `ask.sh` fallbacks for missing `ask.d/` scripts.

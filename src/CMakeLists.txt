@@ -44,3 +44,22 @@ if(PHIRAP_BACKEND_RPATH)
   set_property(TARGET phirap APPEND PROPERTY BUILD_RPATH ${PHIRAP_BACKEND_RPATH})
   set_property(TARGET phirap APPEND PROPERTY INSTALL_RPATH ${PHIRAP_BACKEND_RPATH})
 endif()
+
+if(PHIRAP_ENABLE_WHATSAPP)
+  find_program(PHIRAP_GO NAMES go PATHS /usr/local/go/bin /opt/homebrew/bin)
+  if(PHIRAP_GO)
+    message(STATUS "WhatsApp helper: enabled (${PHIRAP_GO})")
+    add_custom_target(phirap_whatsapp ALL
+      COMMAND "${CMAKE_COMMAND}"
+        "-DGO=${PHIRAP_GO}"
+        "-DSOURCE=${CMAKE_SOURCE_DIR}/whatsapp"
+        "-DOUTPUT=$<TARGET_FILE_DIR:phirap>/phirap-whatsapp${CMAKE_EXECUTABLE_SUFFIX}"
+        -P "${CMAKE_SOURCE_DIR}/tools/build_whatsapp.cmake"
+      VERBATIM)
+    add_dependencies(phirap_whatsapp phirap)
+  else()
+    message(STATUS "WhatsApp helper: disabled (Go not found)")
+  endif()
+else()
+  message(STATUS "WhatsApp helper: disabled by PHIRAP_ENABLE_WHATSAPP=OFF")
+endif()
