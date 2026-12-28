@@ -6,5 +6,8 @@ execute_process(
   RESULT_VARIABLE RESULT)
 if(NOT RESULT EQUAL 0)
   file(REMOVE "${OUTPUT}")
+  if(REQUIRED)
+    message(FATAL_ERROR "The WhatsApp helper could not be built.")
+  endif()
   message(WARNING "The WhatsApp helper could not be built. Phirap works without it, but WhatsApp stays off.")
 endif()

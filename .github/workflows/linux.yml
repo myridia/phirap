@@ -32,9 +32,27 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install build-essential git cmake -y
-          sudo apt-get install libgtk-3-dev -y
-          sudo apt-get install mesa-common-dev libglu1-mesa-dev -y
+          sudo apt-get install -y build-essential git cmake pkg-config gperf patchelf \
+            libgtk-3-dev mesa-common-dev libglu1-mesa-dev \
+            libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libwebp-dev libenchant-2-dev
+
+      - name: TDLib cache
+        id: tdlib
+        uses: actions/cache@v6
+        with:
+          path: ~/tdlib
+          key: tdlib-ubuntu-22.04-1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
+
+      - name: TDLib (only when it is not in the cache)
+        if: steps.tdlib.outputs.cache-hit != 'true'
+        run: |
+          git init tdlib_src
+          cd tdlib_src
+          git fetch --depth 1 https://github.com/tdlib/td.git 1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
+          git checkout FETCH_HEAD
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/tdlib"
+          cmake --build build -j 4
+          cmake --install build --strip
 
       - name: Nappgui
         run: |
@@ -45,11 +63,17 @@ jobs:
           sudo cmake --install build --config Release --prefix /usr/local/nappgui
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Clean
         shell: bash
         run: rm -rf build dist
+
+      - name: Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: whatsapp/go.mod
+          cache-dependency-path: whatsapp/go.sum
 
       - name: Telegram app config
         shell: bash
@@ -65,8 +89,18 @@ jobs:
 
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local/nappgui -Dnappgui_DIR=/usr/local/nappgui/cmake
-          cmake --build build
+          export PKG_CONFIG_PATH="$HOME/tdlib/lib/pkgconfig"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
+          cmake --build build -j 4
+
+      - name: Package
+        run: sh tools/package_linux.sh
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: phirap-linux
+          path: dist/*.tar.gz
 
       - name: Resolve release tag
         id: release
@@ -91,7 +125,7 @@ jobs:
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: 'build/Release/bin/phirap'
+          file: 'dist/*.tar.gz'
           tag: ${{ steps.release.outputs.tag }}
           overwrite: true
           file_glob: true

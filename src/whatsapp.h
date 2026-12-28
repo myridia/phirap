@@ -13,6 +13,9 @@ typedef enum _cal_wa_event_type_t
     ekCAL_WA_EVENT_MESSAGE,
     ekCAL_WA_EVENT_CONNECTION,
     ekCAL_WA_EVENT_UNDELIVERED,
+    ekCAL_WA_EVENT_SENT,
+    ekCAL_WA_EVENT_REVOKED,
+    ekCAL_WA_EVENT_REVOKE_FAILED,
     ekCAL_WA_EVENT_IMAGE,
     ekCAL_WA_EVENT_FILE,
     ekCAL_WA_EVENT_PROGRESS,
@@ -49,7 +52,10 @@ bool_t cal_whatsapp_available(void);
 bool_t cal_whatsapp_connect(WhatsappBackend *backend, const char_t *folder, const bool_t login);
 bool_t cal_whatsapp_is_connected(const WhatsappBackend *backend);
 bool_t cal_whatsapp_pop_event(WhatsappBackend *backend, CalWhatsappEvent *event);
-bool_t cal_whatsapp_send(WhatsappBackend *backend, const char_t *jid, const char_t *text);
+bool_t cal_whatsapp_send(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                         const char_t *text);
+bool_t cal_whatsapp_revoke(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                           const char_t *server);
 bool_t cal_whatsapp_send_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
                               const CalFile *file, const bool_t photo);
 bool_t cal_whatsapp_fetch_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
