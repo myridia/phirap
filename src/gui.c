@@ -42,6 +42,11 @@
 #define CAL_NO_ROW UINT32_MAX
 #define CAL_CHAT_WIDTH 480
 #define CAL_COLUMN_WIDTH 84
+#define CAL_APP_WIDTH 68
+#define CAL_WRITING_PAUSE 5
+#define CAL_WRITING_REPEAT 4
+#define CAL_ATTEND_HOLD 15
+#define CAL_ATTEND_IDLE 180
 #define CAL_CODE_SIZE 300
 #define CAL_BIRD_LIST 28
 #define CAL_BIRD_TAB 20
@@ -150,6 +155,11 @@ struct _chat_t
     char_t menu_link[CAL_LINK_SIZE];
     char_t hover_link[CAL_LINK_SIZE];
     Edit *input;
+    Label *writer;
+    char_t writer_text[160];
+    uint32_t typed;
+    uint64_t typed_at;
+    uint64_t writing_at;
     uint32_t index;
     uint32_t account;
     uint32_t rendered;
@@ -229,6 +239,8 @@ struct _settingsform_t
     PopUp *theme;
     Button *spelling[CAL_SPELL_LANGUAGES];
     Button *tray;
+    Button *apps;
+    Button *writing;
     Cell *restart;
     bool_t restart_now;
     Label *result;
@@ -380,6 +392,11 @@ struct _app_t
     real32_t tab_scale;
     TelegramLogin *login_form;
     WhatsappLink *link_form;
+    bool_t apps;
+    bool_t writing;
+    const Chat *seen_chat;
+    uint64_t active_at;
+    uint64_t attend_at;
     AccountManager *manager;
     LogPane panes[CAL_MAX_LOG_PANES];
     char_t log_text[CAL_LOG_SIZE];
@@ -1545,6 +1562,13 @@ static void i_draw_waiting(const App *app, DCtx *ctx, const uint32_t count, cons
     draw_text(ctx, text, count_x - width / 2, count_y);
 }
 
+static color_t i_app_color(const uint32_t protocol)
+{
+    if (protocol == 2)
+        return color_rgb(30, 160, 90);
+    return protocol == 1 ? color_rgb(42, 145, 210) : color_rgb(205, 125, 45);
+}
+
 static void i_OnListDraw(App *app, Event *e)
 {
     const EvDraw *p = event_params(e, EvDraw);
@@ -1555,10 +1579,13 @@ static void i_OnListDraw(App *app, Event *e)
     const bool_t wide = app->column == ekCAL_COLUMN_MESSAGE || app->column == ekCAL_COLUMN_ACCOUNT
                             ? TRUE : FALSE;
     const real32_t column_width = wide == TRUE ? p->width * 0.38f : CAL_COLUMN_WIDTH * i_scale;
-    const real32_t column_x = p->width - CAL_SCROLLBAR - 4 - column_width;
-    const bool_t column = app->column != ekCAL_COLUMN_NONE && column_x - text_x > 90 * i_scale
+    const real32_t app_width = CAL_APP_WIDTH * i_scale;
+    const real32_t app_x = p->width - CAL_SCROLLBAR - 4 - app_width;
+    const bool_t apps = app->apps == TRUE && app_x - text_x > 80 * i_scale ? TRUE : FALSE;
+    const real32_t column_x = (apps == TRUE ? app_x - 8 : p->width - CAL_SCROLLBAR - 4) - column_width;
+    const bool_t column = app->column != ekCAL_COLUMN_NONE && column_x - text_x > 80 * i_scale
                               ? TRUE : FALSE;
-    const real32_t limit = column == TRUE ? column_x : p->width;
+    const real32_t limit = column == TRUE ? column_x : apps == TRUE ? app_x : p->width;
     uint32_t row = p->y > 0 ? (uint32_t)(p->y / height) : 0;
 
     draw_fill_color(p->ctx, i_page_color());
@@ -1576,7 +1603,7 @@ static void i_OnListDraw(App *app, Event *e)
         char_t status_text[128];
         char_t *line_end;
         real32_t text_width = limit - text_x - 8;
-        const real32_t bird_x = limit - (column == TRUE ? 0 : CAL_SCROLLBAR) - 26 * i_scale;
+        const real32_t bird_x = limit - (column == TRUE || apps == TRUE ? 0 : CAL_SCROLLBAR) - 26 * i_scale;
         uint32_t waiting;
 
         if (buddy == NULL)
@@ -1611,6 +1638,19 @@ static void i_OnListDraw(App *app, Event *e)
         {
             text_width = bird_x - 16 * i_scale - text_x;
             i_draw_waiting(app, p->ctx, waiting, bird_x, y + height / 2);
+        }
+        if (apps == TRUE)
+        {
+            const CalAccount *account = cal_backend_account(
+                app->backend, cal_backend_buddy_account(app->backend, app->rows[row]));
+
+            if (account != NULL)
+            {
+                draw_text_width(p->ctx, app_width);
+                draw_font(p->ctx, app->list_small);
+                draw_text_color(p->ctx, i_app_color(i_protocol_index(account->protocol)));
+                draw_text(p->ctx, i_protocol_name(account->protocol), app_x, y + height / 2);
+            }
         }
         if (column == TRUE)
         {
@@ -2003,6 +2043,11 @@ static bool_t i_is_file(const CalMessage *message)
                ? TRUE : FALSE;
 }
 
+static bool_t i_sent_here(const CalMessage *message)
+{
+    return message->own == TRUE && (message->remote == NULL || message->remote[0] == '\0') ? TRUE : FALSE;
+}
+
 static bool_t i_file_ready(const CalMessage *message)
 {
     return message->file != NULL && message->file[0] != '\0' && hfile_exists(message->file, NULL) == TRUE
@@ -2022,13 +2067,13 @@ static void i_file_note(const CalMessage *message, char_t *out, const uint32_t s
     char_t bytes[32];
 
     if (message->progress == PHIRAP_PROGRESS_FAILED)
-        bstd_sprintf(out, size, "%s", message->own == TRUE ? "Not sent" : "Failed. Click to try again");
+        bstd_sprintf(out, size, "%s", i_sent_here(message) == TRUE ? "Not sent" : "Failed. Click to try again");
     else if (message->progress > 0)
-        bstd_sprintf(out, size, "%s %u %%", message->own == TRUE ? "Sending" : "Downloading",
+        bstd_sprintf(out, size, "%s %u %%", i_sent_here(message) == TRUE ? "Sending" : "Downloading",
                      (unsigned)message->progress);
     else if (i_file_ready(message) == TRUE)
         bstd_sprintf(out, size, "%s", "Click to open");
-    else if (message->own == TRUE)
+    else if (i_sent_here(message) == TRUE)
         bstd_sprintf(out, size, "%s", "File moved or deleted");
     else
     {
@@ -2350,6 +2395,7 @@ static void i_OnRichMove(Chat *chat, Event *e)
     const EvMouse *p = event_params(e, EvMouse);
     char_t link[CAL_LINK_SIZE];
 
+    chat->app->active_at = (uint64_t)time(NULL);
     i_link_at(chat, i_bubble_at(chat, p->x, p->y), p->x, p->y, link);
     i_rich_hover(chat, link);
 }
@@ -2498,7 +2544,7 @@ static void i_use_file(Chat *chat, const uint32_t index)
         return;
     if (i_file_ready(message) == TRUE)
         i_open_file(chat, message->file);
-    else if (message->own == TRUE)
+    else if (i_sent_here(message) == TRUE)
         i_set_status(chat->app, "This file was moved or deleted.");
     else if (cal_backend_fetch_file(chat->app->backend, chat->index, index) == TRUE)
         i_set_status(chat->app, "Downloading the file...");
@@ -3124,7 +3170,7 @@ static void i_offer_photo(Chat *chat, const char_t *chosen)
     }
     else if (width + height > 10000 || width > height * 20 || height > width * 20)
     {
-        i_show_notice(chat, "Telegram does not accept a picture of this shape or size.");
+        i_show_notice(chat, "This picture is too large, too long or too narrow to be sent as a photo.");
     }
     else
     {
@@ -3176,7 +3222,7 @@ static void i_offer_file(Chat *chat, const char_t *path)
     }
     if (size > CAL_FILE_MAX_BYTES)
     {
-        i_show_notice(chat, "This file is too large. Telegram accepts up to 2 GB.");
+        i_show_notice(chat, "This file is too large. Files can have up to 2 GB.");
         return;
     }
 
@@ -3235,7 +3281,7 @@ static void i_OnDropIdle(App *app, Event *e)
 
             chat->dropped = NULL;
             if (cal_backend_can_send_photo(app->backend, i_chat_index(app, chat)) == FALSE)
-                i_show_notice(chat, "Files can only be sent in Telegram chats for now.");
+                i_show_notice(chat, "Files can only be sent in Telegram and WhatsApp chats for now.");
             else if (path[0] != '\0')
                 i_offer_file(chat, path);
             else
@@ -3773,6 +3819,9 @@ static void i_open_chat(App *app, const uint32_t index)
     chat->rich = view_custom(TRUE, TRUE);
     chat->body = panel_create();
     chat->input = i_new_multiline();
+    chat->writer = i_new_label();
+    label_text(chat->writer, "");
+    label_color(chat->writer, i_soft_color());
     emotion = i_new_button();
     send = i_new_button();
 
@@ -3810,7 +3859,7 @@ static void i_open_chat(App *app, const uint32_t index)
     button_OnClick(send, listener(chat, i_OnChatSend, Chat));
 
     layout = layout_create(1, 4);
-    toolbar = layout_create(photos == TRUE ? 2 : 1, 1);
+    toolbar = layout_create(photos == TRUE ? 3 : 2, 1);
     bottom = layout_create(2, 1);
     layout_view(layout, chat->header, 0, 0);
     plain = layout_create(1, 1);
@@ -3838,13 +3887,15 @@ static void i_open_chat(App *app, const uint32_t index)
         layout_button(toolbar, photo, 1, 0);
         layout_halign(toolbar, 1, 0, ekLEFT);
         layout_hmargin(toolbar, 0, 6);
-        layout_hexpand(toolbar, 1);
     }
     else
     {
         layout_halign(toolbar, 0, 0, ekLEFT);
-        layout_hexpand(toolbar, 0);
     }
+    layout_label(toolbar, chat->writer, photos == TRUE ? 2 : 1, 0);
+    layout_halign(toolbar, photos == TRUE ? 2 : 1, 0, ekJUSTIFY);
+    layout_hmargin(toolbar, photos == TRUE ? 1 : 0, 10);
+    layout_hexpand(toolbar, photos == TRUE ? 2 : 1);
     layout_edit(bottom, chat->input, 0, 0);
     layout_button(bottom, send, 1, 0);
     layout_hexpand(bottom, 0);
@@ -5738,6 +5789,90 @@ static bool_t i_is_seen(const App *app, const Chat *chat)
     return cal_tray_is_active(view_native(chat->rich)) != 0 ? TRUE : FALSE;
 }
 
+static uint32_t i_text_mark(const char_t *text)
+{
+    uint32_t mark = 0;
+
+    for (; text != NULL && *text != '\0'; text += 1)
+        mark = mark * 31u + (unsigned char)*text;
+    return mark;
+}
+
+static void i_update_writing(App *app)
+{
+    const uint64_t now = (uint64_t)time(NULL);
+    const Chat *front = NULL;
+    uint32_t front_index = PHIRAP_MAX_BUDDIES;
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        Chat *chat = app->chats[i];
+        uint32_t index;
+        uint32_t mark;
+        bool_t seen;
+        bool_t writing;
+        char_t text[160];
+
+        if (chat == NULL)
+            continue;
+        index = i_chat_index(app, chat);
+        if (index >= PHIRAP_MAX_BUDDIES)
+            continue;
+        seen = i_is_seen(app, chat);
+        mark = i_text_mark(edit_get_text(chat->input));
+        if (mark != chat->typed)
+        {
+            chat->typed = mark;
+            chat->typed_at = now;
+            app->active_at = now;
+        }
+        if (seen == TRUE)
+        {
+            front = chat;
+            front_index = index;
+        }
+
+        writing = app->writing == TRUE && seen == TRUE && mark != 0
+                          && now - chat->typed_at < CAL_WRITING_PAUSE
+                      ? TRUE : FALSE;
+        if (writing == TRUE && now - chat->writing_at >= CAL_WRITING_REPEAT)
+        {
+            cal_backend_writing(app->backend, index, TRUE);
+            chat->writing_at = now;
+        }
+        else if (writing == FALSE && chat->writing_at != 0)
+        {
+            cal_backend_writing(app->backend, index, FALSE);
+            chat->writing_at = 0;
+        }
+
+        cal_backend_writer(app->backend, index, text, sizeof(text));
+        if (strcmp(text, chat->writer_text) != 0)
+        {
+            bstd_sprintf(chat->writer_text, sizeof(chat->writer_text), "%s", text);
+            label_text(chat->writer, text);
+        }
+    }
+
+    if (front != app->seen_chat)
+    {
+        app->seen_chat = front;
+        if (front != NULL)
+            app->active_at = now;
+    }
+    if (front != NULL && now - app->active_at < CAL_ATTEND_IDLE
+        && cal_backend_status(app->backend) == ekCAL_AVAILABLE)
+    {
+        app->attend_at = now;
+        cal_backend_attend(app->backend, front_index);
+    }
+    else if (now - app->attend_at >= CAL_ATTEND_HOLD)
+    {
+        cal_backend_attend(app->backend, PHIRAP_MAX_BUDDIES);
+    }
+}
+
 static void i_update_tray(App *app)
 {
     uint32_t i;
@@ -5843,6 +5978,27 @@ static void i_OnShowTray(SettingsForm *form, Event *e)
     unref(e);
 }
 
+static void i_OnShowApps(SettingsForm *form, Event *e)
+{
+    form->app->apps = button_get_state(form->apps) == ekGUI_ON ? TRUE : FALSE;
+    view_update(form->app->list);
+    label_text(form->result, cal_settings_set_apps(form->app->apps) == TRUE
+                                 ? "Saved." : "Could not save the settings.");
+    unref(e);
+}
+
+static void i_OnShowWriting(SettingsForm *form, Event *e)
+{
+    form->app->writing = button_get_state(form->writing) == ekGUI_ON ? TRUE : FALSE;
+    if (cal_settings_set_writing(form->app->writing) == FALSE)
+        label_text(form->result, "Could not save the settings.");
+    else
+        label_text(form->result, form->app->writing == TRUE
+                                     ? "Others can now see when you are writing."
+                                     : "Others no longer see when you are writing.");
+    unref(e);
+}
+
 static void i_OnSpelling(SettingsForm *form, Event *e)
 {
     uint32_t languages = 0;
@@ -5913,6 +6069,7 @@ static void i_OnSettings(App *app, Event *e)
     PopUp *style = popup_create();
     PopUp *chats = popup_create();
     Label *column_label = i_new_label();
+    Layout *checks;
     PopUp *column = popup_create();
     PopUp *text_size = popup_create();
     Button *show_log = i_new_check();
@@ -6021,23 +6178,30 @@ static void i_OnSettings(App *app, Event *e)
     layout_hmargin(size_row, 0, 8);
     layout_hexpand(size_row, 1);
     layout_layout(layout, size_row, 0, 0);
+    checks = layout_create(1, cal_tray_available() != 0 ? 4 : 3);
+    form.apps = i_new_check();
+    button_text(form.apps, "Show the app of each contact (WhatsApp, Telegram, XMPP)");
+    button_state(form.apps, app->apps == TRUE ? ekGUI_ON : ekGUI_OFF);
+    button_OnClick(form.apps, listener(&form, i_OnShowApps, SettingsForm));
+    form.writing = i_new_check();
+    button_text(form.writing, "Show others when I am writing");
+    button_state(form.writing, app->writing == TRUE ? ekGUI_ON : ekGUI_OFF);
+    button_OnClick(form.writing, listener(&form, i_OnShowWriting, SettingsForm));
+    layout_button(checks, form.apps, 0, 0);
+    layout_button(checks, form.writing, 0, 1);
+    layout_button(checks, show_log, 0, 2);
+    layout_vmargin(checks, 0, 8);
+    layout_vmargin(checks, 1, 8);
     if (cal_tray_available() != 0)
     {
-        Layout *checks = layout_create(1, 2);
-
         form.tray = i_new_check();
         button_text(form.tray, "Show an icon near the clock and keep running when closed");
         button_state(form.tray, cal_settings_tray() == TRUE ? ekGUI_ON : ekGUI_OFF);
         button_OnClick(form.tray, listener(&form, i_OnShowTray, SettingsForm));
-        layout_button(checks, show_log, 0, 0);
-        layout_button(checks, form.tray, 0, 1);
-        layout_vmargin(checks, 0, 8);
-        layout_layout(layout, checks, 0, 1);
+        layout_button(checks, form.tray, 0, 3);
+        layout_vmargin(checks, 2, 8);
     }
-    else
-    {
-        layout_button(layout, show_log, 0, 1);
-    }
+    layout_layout(layout, checks, 0, 1);
     layout_label(layout, result, 0, 2);
     layout_button(buttons, restart, 0, 0);
     form.restart = layout_cell(buttons, 0, 0);
@@ -6259,6 +6423,8 @@ App *phirap_create(void)
     app->show_log = cal_settings_show_log();
     app->rich = cal_settings_rich();
     app->column = cal_settings_column();
+    app->apps = cal_settings_apps();
+    app->writing = cal_settings_writing();
     cal_spell_choose(cal_settings_spelling());
     i_log(app, "Phirap started.");
     i_log(app, cal_backend_xmpp_available() == TRUE
@@ -6515,6 +6681,7 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
     }
 
     i_update_tray(app);
+    i_update_writing(app);
     links = i_links(app);
     if (app->links != links)
         i_accounts_changed(app);

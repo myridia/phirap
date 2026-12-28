@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CAL_XMPP_CHAT_STATES "http://jabber.org/protocol/chatstates"
+
 #if PHIRAP_HAVE_XMPP
 #include <strophe.h>
 #define CAL_ROSTER_ID "phirap-roster"
@@ -345,6 +347,18 @@ static int i_stop_handler(xmpp_ctx_t *ctx, void *userdata)
     return 1;
 }
 
+static void i_add_chat_state(xmpp_ctx_t *ctx, xmpp_stanza_t *message, const char_t *state)
+{
+    xmpp_stanza_t *child = xmpp_stanza_new(ctx);
+
+    if (child == NULL)
+        return;
+    xmpp_stanza_set_name(child, state);
+    xmpp_stanza_set_ns(child, CAL_XMPP_CHAT_STATES);
+    xmpp_stanza_add_child(message, child);
+    xmpp_stanza_release(child);
+}
+
 static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
@@ -369,6 +383,18 @@ static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
             if (message != NULL)
             {
                 xmpp_message_set_body(message, item.body);
+                i_add_chat_state(ctx, message, "active");
+                xmpp_send(backend->conn, message);
+                xmpp_stanza_release(message);
+            }
+        }
+        else if (item.type == ekCAL_XMPP_OUT_STATE)
+        {
+            xmpp_stanza_t *message = xmpp_message_new(ctx, "chat", item.jid, NULL);
+
+            if (message != NULL)
+            {
+                i_add_chat_state(ctx, message, item.text);
                 xmpp_send(backend->conn, message);
                 xmpp_stanza_release(message);
             }
@@ -730,10 +756,17 @@ static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *use
     memset(&event, 0, sizeof(event));
     event.body = i_message_text(ctx, stanza);
     if (event.body == NULL)
-        return 1;
+    {
+        xmpp_stanza_t *state = xmpp_stanza_get_child_by_ns(stanza, CAL_XMPP_CHAT_STATES);
+        const char_t *name = state != NULL ? xmpp_stanza_get_name(state) : NULL;
+
+        if (name == NULL || (type != NULL && strcmp(type, "groupchat") == 0))
+            return 1;
+        event.status = strcmp(name, "composing") == 0 ? ekCAL_AVAILABLE : ekCAL_OFFLINE;
+    }
 
     bare = xmpp_jid_bare(ctx, from);
-    event.type = ekCAL_XMPP_EVENT_MESSAGE;
+    event.type = event.body != NULL ? ekCAL_XMPP_EVENT_MESSAGE : ekCAL_XMPP_EVENT_TYPING;
     bstd_sprintf(event.jid, sizeof(event.jid), "%s", bare != NULL ? bare : from);
     if (i_push_event(backend, &event) == FALSE)
         cal_text_free(&event.body);
@@ -1072,6 +1105,19 @@ bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *text
         return TRUE;
     cal_text_free(&item.body);
     return FALSE;
+}
+
+bool_t cal_xmpp_writing(XmppBackend *backend, const char_t *jid, const bool_t writing)
+{
+    CalXmppOut item;
+
+    if (backend == NULL || cal_xmpp_available() == FALSE || cal_xmpp_is_connected(backend) == FALSE)
+        return FALSE;
+    memset(&item, 0, sizeof(item));
+    item.type = ekCAL_XMPP_OUT_STATE;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", jid);
+    bstd_sprintf(item.text, sizeof(item.text), "%s", writing == TRUE ? "composing" : "paused");
+    return i_push_out(backend, &item);
 }
 
 bool_t cal_xmpp_set_status(XmppBackend *backend, const cal_status_t status, const char_t *text)

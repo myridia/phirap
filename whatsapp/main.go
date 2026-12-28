@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,8 +41,16 @@ type bridge struct {
 	container *sqlstore.Container
 	client    *whatsmeow.Client
 	login     bool
+	folder    string
+	media     string
 	sends     chan outgoing
+	medias    chan outgoingMedia
 	ready     sync.Once
+
+	fetching   sync.Map
+	fetchSlots chan struct{}
+	avatars    avatarQueue
+	states     chan []string
 }
 
 func (b *bridge) open(folder string, login bool) error {
@@ -51,6 +60,12 @@ func (b *bridge) open(folder string, login bool) error {
 	}
 	if err := os.Chdir(folder); err != nil {
 		return err
+	}
+	b.folder = folder
+	if left, err := filepath.Glob(uploadPattern); err == nil {
+		for _, name := range left {
+			os.Remove(name)
+		}
 	}
 	db, err := sql.Open("sqlite", databaseAddress)
 	if err != nil {
@@ -64,6 +79,9 @@ func (b *bridge) open(folder string, login bool) error {
 	device, err := b.container.GetFirstDevice(context.Background())
 	if err != nil {
 		return err
+	}
+	if device.ID != nil {
+		b.media = filepath.Join(filepath.Dir(folder), "media", device.ID.User)
 	}
 	store.DeviceProps.Os = proto.String("Phirap")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
@@ -81,6 +99,7 @@ func (b *bridge) connect() {
 			emit("unlinked")
 			return
 		}
+		b.showAvatars()
 		if err := b.client.Connect(); err != nil {
 			emit("stopped", "WhatsApp cannot be reached. Check the internet connection.")
 		}
@@ -152,6 +171,7 @@ func (b *bridge) handle(raw any) {
 			return
 		}
 		emit("online")
+		go func() { b.states <- []string{"again"} }()
 		go b.sendContacts()
 	case *events.Disconnected:
 		if !b.login {
@@ -201,6 +221,16 @@ func (b *bridge) handle(raw any) {
 		if !b.login && evt.Name != nil {
 			emit("contact", evt.JID.String(), evt.Name.Name)
 		}
+	case *events.ChatPresence:
+		if !b.login {
+			b.writing(evt)
+		}
+	case *events.Presence:
+		if !b.login {
+			b.seen(evt)
+		}
+	case *events.Picture:
+		b.wantAvatar(b.phoneAddress(evt.JID, types.JID{}), true, true)
 	case *events.Message:
 		if !b.login {
 			b.receive(evt)
@@ -260,6 +290,7 @@ func (b *bridge) sendContacts() {
 		for jid, info := range contacts {
 			if name := savedName(info); name != "" && jid.Server == types.DefaultUserServer {
 				emit("contact", jid.String(), name)
+				b.wantAvatar(jid, false, false)
 			}
 		}
 	}
@@ -269,6 +300,7 @@ func (b *bridge) sendContacts() {
 	}
 	for _, group := range groups {
 		emit("contact", group.JID.String(), group.GroupName.Name)
+		b.wantAvatar(group.JID, false, false)
 	}
 }
 
@@ -279,7 +311,11 @@ func (b *bridge) receive(evt *events.Message) {
 	if text == "" || chat.Server == types.BroadcastServer || chat.Server == types.NewsletterServer {
 		return
 	}
-	if evt.IsViewOnce {
+	var found *attachment
+	if !evt.IsEdit && !viewOnce(evt) {
+		found = findAttachment(evt.Message)
+	}
+	if viewOnce(evt) {
 		text = "A photo, video or voice message that can be opened once. Open it on your phone."
 	}
 	if evt.IsEdit {
@@ -301,7 +337,23 @@ func (b *bridge) receive(evt *events.Message) {
 	if evt.Info.IsFromMe {
 		own = "1"
 	}
-	emit("message", chat.String(), name, strconv.FormatInt(evt.Info.Timestamp.Unix(), 10), own, text)
+	b.wantAvatar(chat, true, false)
+	id := localID(evt.Info)
+	when := strconv.FormatInt(evt.Info.Timestamp.Unix(), 10)
+	if found == nil {
+		emit("message", chat.String(), name, when, own, text, id, "", "0", "0", "0", "0")
+		return
+	}
+	loading := "0"
+	if found.photo {
+		loading = "1"
+	}
+	emit("message", chat.String(), name, when, own, text, id, found.token,
+		strconv.FormatUint(found.size, 10), strconv.FormatUint(uint64(found.width), 10),
+		strconv.FormatUint(uint64(found.height), 10), loading)
+	if found.photo {
+		go b.fetch(chat.String(), id, found)
+	}
 }
 
 func (b *bridge) sendLoop() {
@@ -330,7 +382,13 @@ func (b *bridge) quit() {
 }
 
 func main() {
-	b := &bridge{sends: make(chan outgoing, 256)}
+	b := &bridge{
+		sends:      make(chan outgoing, 256),
+		medias:     make(chan outgoingMedia, 256),
+		fetchSlots: make(chan struct{}, 3),
+		avatars:    avatarQueue{wake: make(chan struct{}, 1)},
+		states:     make(chan []string, 64),
+	}
 	reader := bufio.NewReader(os.Stdin)
 	for {
 		line, err := reader.ReadString('\n')
@@ -345,12 +403,33 @@ func main() {
 				continue
 			}
 			go b.sendLoop()
+			go b.mediaLoop()
+			go b.stateLoop()
+			go b.avatarLoop()
 			go b.connect()
 		case fields[0] == "send" && len(fields) == 3 && b.client != nil:
 			select {
 			case b.sends <- outgoing{chat: fields[1], text: fields[2]}:
 			default:
 				emit("undelivered", fields[1])
+			}
+		case fields[0] == "media" && len(fields) == 9 && b.client != nil:
+			item := outgoingMedia{
+				chat: fields[1], id: fields[2], kind: fields[3], path: fields[4],
+				width: number(fields[5]), height: number(fields[6]), seconds: number(fields[7]), caption: fields[8],
+			}
+			select {
+			case b.medias <- item:
+			default:
+				emit("mediafailed", item.chat, item.id, "Too many files at once. Please wait a little.")
+			}
+		case fields[0] == "fetch" && len(fields) == 4 && b.client != nil:
+			go b.fetchToken(fields[1], fields[2], fields[3])
+		case (fields[0] == "attend" && len(fields) == 2 || fields[0] == "writing" && len(fields) == 3) && b.client != nil:
+			b.states <- fields
+		case fields[0] == "avatar" && len(fields) == 2 && b.client != nil:
+			if jid, err := types.ParseJID(fields[1]); err == nil {
+				b.wantAvatar(jid, true, false)
 			}
 		case fields[0] == "logout" && b.client != nil:
 			ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)

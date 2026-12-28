@@ -98,6 +98,9 @@ typedef struct _cal_buddy_t
     uint64_t last_chat;
     cal_seen_t seen;
     uint64_t last_seen;
+    char_t writer[64];
+    uint32_t writing;
+    uint64_t writing_until;
 } CalBuddy;
 
 typedef struct _cal_event_t
@@ -201,6 +204,13 @@ bool_t cal_backend_account_update(Backend *backend, uint32_t index, const CalAcc
 bool_t cal_backend_account_delete(Backend *backend, uint32_t index);
 bool_t cal_backend_store(Backend *backend);
 bool_t cal_backend_poll(Backend *backend, CalEvent *event);
+bool_t cal_backend_writer(const Backend *backend, const uint32_t index, char_t *out, const uint32_t size);
+void cal_backend_writing(Backend *backend, const uint32_t index, const bool_t writing);
+void cal_backend_attend(Backend *backend, const uint32_t index);
+bool_t cal_settings_apps(void);
+bool_t cal_settings_set_apps(const bool_t apps);
+bool_t cal_settings_writing(void);
+bool_t cal_settings_set_writing(const bool_t writing);
 bool_t cal_settings_show_log(void);
 bool_t cal_settings_set_show_log(const bool_t show);
 uint32_t cal_settings_text_size(void);

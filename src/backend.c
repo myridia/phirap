@@ -29,6 +29,8 @@
 #endif
 
 #define CAL_MAX_BUDDIES PHIRAP_MAX_BUDDIES
+#define CAL_ONLINE_SECONDS 3600
+#define CAL_FIRST_AVATARS 50
 #define CAL_MAX_PENDING 512
 #define CAL_LINE_MAX 2048
 #define CAL_FIELD_MAX PHIRAP_MAX_TEXT
@@ -50,6 +52,7 @@ typedef struct _session_t
     XmppBackend *xmpp;
     TelegramBackend *telegram;
     WhatsappBackend *whatsapp;
+    char_t attended[128];
     char_t note[256];
     bool_t wanted;
     bool_t paused;
@@ -223,6 +226,8 @@ static CalMessage *i_add_message(Backend *backend, const uint32_t index, const b
     message->text = copy;
     message->marks = cal_text_copy(marks);
     message->own = own;
+    if (own == FALSE)
+        buddy->writing = 0;
     buddy->last_chat = (uint64_t)now;
     session = i_session(backend, buddy->account);
     if (session != NULL)
@@ -386,6 +391,20 @@ static uint32_t i_contact(Backend *backend, const Session *session, const char_t
     return index;
 }
 
+static void i_set_writer(Backend *backend, const Session *session, const char_t *handle,
+                         const char_t *name, const uint32_t kind, const uint32_t seconds)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, handle);
+    CalBuddy *buddy;
+
+    if (index >= PHIRAP_MAX_BUDDIES)
+        return;
+    buddy = &backend->buddies[index];
+    bstd_sprintf(buddy->writer, sizeof(buddy->writer), "%s", name);
+    buddy->writing = kind;
+    buddy->writing_until = kind > 0 ? (uint64_t)time(NULL) + seconds : 0;
+}
+
 static void i_connection_changed(Backend *backend, Session *session, const char_t *text)
 {
     bstd_sprintf(session->note, sizeof(session->note), "%s", text);
@@ -431,6 +450,10 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
                 i_add_message(backend, index, FALSE, event.body, NULL);
                 i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, PHIRAP_MESSAGE_EVENT);
             }
+        }
+        else if (event.type == ekCAL_XMPP_EVENT_TYPING)
+        {
+            i_set_writer(backend, session, event.jid, "", event.status == ekCAL_AVAILABLE ? 1 : 0, 60);
         }
         else if (event.type == ekCAL_XMPP_EVENT_CONNECTION)
         {
@@ -575,6 +598,10 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
         {
             i_set_activity(backend, session, &event);
         }
+        else if (event.type == ekCAL_TG_EVENT_TYPING)
+        {
+            i_set_writer(backend, session, event.jid, event.name, event.width, 8);
+        }
         else if (event.type == ekCAL_TG_EVENT_CONNECTION)
         {
             i_connection_changed(backend, session, event.text);
@@ -582,6 +609,91 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
         cal_text_free(&event.body);
         cal_text_free(&event.marks);
         cal_text_free(&event.remote);
+    }
+}
+
+static void i_set_whatsapp_media(Backend *backend, Session *session, const CalWhatsappEvent *event)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, event->jid);
+    CalMessage *message = i_find_message(backend, index, event->id);
+
+    if (message == NULL)
+        return;
+    if (event->type == ekCAL_WA_EVENT_IMAGE)
+    {
+        cal_text_free(&message->image);
+        cal_text_free(&message->remote);
+        message->image = cal_text_copy(event->body);
+        message->progress = 0;
+        backend->buddies[index].image_version += 1;
+    }
+    else if (event->type == ekCAL_WA_EVENT_FILE)
+    {
+        cal_text_free(&message->file);
+        message->file = cal_text_copy(event->body);
+        message->progress = 0;
+    }
+    else
+    {
+        message->progress = event->type == ekCAL_WA_EVENT_PROGRESS ? event->progress
+                                                                   : PHIRAP_PROGRESS_FAILED;
+    }
+    if (event->type == ekCAL_WA_EVENT_MEDIA_FAILED)
+        i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, event->text);
+    else
+        i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+}
+
+static void i_set_whatsapp_state(Backend *backend, Session *session, const CalWhatsappEvent *event)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, event->jid);
+    const bool_t dirty = session->dirty;
+    CalBuddy *buddy;
+
+    if (index >= PHIRAP_MAX_BUDDIES)
+        return;
+    buddy = &backend->buddies[index];
+    if (event->type == ekCAL_WA_EVENT_AVATAR)
+    {
+        bstd_sprintf(buddy->photo, sizeof(buddy->photo), "%s", event->text);
+        buddy->photo_version = i_next_photo_version();
+    }
+    else if (event->own == TRUE)
+    {
+        buddy->seen = ekCAL_SEEN_ONLINE;
+        buddy->last_seen = (uint64_t)time(NULL) + CAL_ONLINE_SECONDS;
+    }
+    else if (event->when > 0)
+    {
+        buddy->seen = ekCAL_SEEN_TIME;
+        buddy->last_seen = event->when;
+    }
+    else if (buddy->seen == ekCAL_SEEN_ONLINE)
+    {
+        buddy->seen = ekCAL_SEEN_TIME;
+        buddy->last_seen = (uint64_t)time(NULL);
+    }
+    if (backend->event_head == backend->event_tail)
+    {
+        i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+        session->dirty = dirty;
+    }
+}
+
+static void i_want_avatars(const Backend *backend, const Session *session)
+{
+    uint32_t left = CAL_FIRST_AVATARS;
+    uint32_t i;
+
+    for (i = 0; i < backend->count && left > 0; i += 1)
+    {
+        const CalBuddy *buddy = &backend->buddies[i];
+
+        if (buddy->account == session->id && buddy->message_count > 0 && buddy->photo[0] == '\0')
+        {
+            cal_whatsapp_want_avatar(session->whatsapp, buddy->handle);
+            left -= 1;
+        }
     }
 }
 
@@ -628,6 +740,16 @@ static void i_poll_whatsapp_events(Backend *backend, Session *session)
                                      local->tm_hour, local->tm_min);
                     buddy->last_chat = event.when > last_chat ? event.when : last_chat;
                 }
+                if (message != NULL)
+                {
+                    bstd_sprintf(message->id, sizeof(message->id), "%s", event.id);
+                    message->remote = event.remote;
+                    event.remote = NULL;
+                    message->size = event.size;
+                    message->image_width = event.width;
+                    message->image_height = event.height;
+                    message->progress = event.progress;
+                }
                 if (event.own == TRUE)
                     i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
                 else
@@ -645,8 +767,24 @@ static void i_poll_whatsapp_events(Backend *backend, Session *session)
         else if (event.type == ekCAL_WA_EVENT_CONNECTION || event.type == ekCAL_WA_EVENT_FAILED)
         {
             i_connection_changed(backend, session, event.text);
+            if (event.type == ekCAL_WA_EVENT_CONNECTION)
+                i_want_avatars(backend, session);
+        }
+        else if (event.type == ekCAL_WA_EVENT_TYPING)
+        {
+            i_set_writer(backend, session, event.jid, event.name, event.progress, 25);
+        }
+        else if (event.type == ekCAL_WA_EVENT_SEEN || event.type == ekCAL_WA_EVENT_AVATAR)
+        {
+            i_set_whatsapp_state(backend, session, &event);
+        }
+        else if (event.type == ekCAL_WA_EVENT_IMAGE || event.type == ekCAL_WA_EVENT_FILE
+                 || event.type == ekCAL_WA_EVENT_PROGRESS || event.type == ekCAL_WA_EVENT_MEDIA_FAILED)
+        {
+            i_set_whatsapp_media(backend, session, &event);
         }
         cal_text_free(&event.body);
+        cal_text_free(&event.remote);
     }
 }
 
@@ -2389,6 +2527,68 @@ bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *te
     return TRUE;
 }
 
+bool_t cal_backend_writer(const Backend *backend, const uint32_t index, char_t *out, const uint32_t size)
+{
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+
+    out[0] = '\0';
+    if (buddy == NULL || buddy->writing == 0 || buddy->writing_until <= (uint64_t)time(NULL))
+        return FALSE;
+    bstd_sprintf(out, size, "%s %s", buddy->writer[0] != '\0' ? buddy->writer : buddy->name,
+                 buddy->writing == 2 ? "is recording a voice message..." : "is writing...");
+    return TRUE;
+}
+
+void cal_backend_writing(Backend *backend, const uint32_t index, const bool_t writing)
+{
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+    const Session *session = buddy != NULL ? i_session(backend, buddy->account) : NULL;
+
+    if (session == NULL || i_session_online(session) == FALSE || buddy->status == ekCAL_OFFLINE)
+        return;
+    if (i_is_telegram(session->account.protocol) == TRUE)
+        cal_telegram_writing(session->telegram, buddy->handle, writing);
+    else if (i_is_whatsapp(session->account.protocol) == TRUE)
+        cal_whatsapp_writing(session->whatsapp, buddy->handle, writing);
+    else
+        cal_xmpp_writing(session->xmpp, buddy->handle, writing);
+}
+
+void cal_backend_attend(Backend *backend, const uint32_t index)
+{
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+    uint32_t i;
+
+    if (backend == NULL)
+        return;
+    for (i = 0; i < backend->nsessions; i += 1)
+    {
+        Session *session = &backend->sessions[i];
+        const char_t *handle = buddy != NULL && buddy->account == session->id ? buddy->handle : "";
+        uint32_t before;
+
+        if (session->whatsapp == NULL)
+            continue;
+        if (cal_whatsapp_is_connected(session->whatsapp) == FALSE)
+        {
+            session->attended[0] = '\0';
+            continue;
+        }
+        if (strcmp(session->attended, handle) == 0
+            || cal_whatsapp_attend(session->whatsapp, handle) == FALSE)
+            continue;
+        before = i_find_buddy(backend, session->id, session->attended);
+        if (before < PHIRAP_MAX_BUDDIES && backend->buddies[before].seen == ekCAL_SEEN_ONLINE)
+        {
+            backend->buddies[before].seen = ekCAL_SEEN_TIME;
+            backend->buddies[before].last_seen = (uint64_t)time(NULL);
+        }
+        bstd_sprintf(session->attended, sizeof(session->attended), "%s", handle);
+        if (handle[0] != '\0')
+            cal_whatsapp_want_avatar(session->whatsapp, handle);
+    }
+}
+
 bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index)
 {
     const Session *session;
@@ -2396,7 +2596,19 @@ bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index)
     if (backend == NULL || index >= backend->count)
         return FALSE;
     session = i_session(backend, backend->buddies[index].account);
-    return session != NULL ? i_is_telegram(session->account.protocol) : FALSE;
+    if (session == NULL)
+        return FALSE;
+    return i_is_telegram(session->account.protocol) == TRUE
+                   || i_is_whatsapp(session->account.protocol) == TRUE
+               ? TRUE : FALSE;
+}
+
+static void i_own_id(char_t *id, const uint32_t size)
+{
+    static uint32_t number = 0;
+
+    number += 1;
+    bstd_sprintf(id, size, "own-%lu-%u", (unsigned long)time(NULL), (unsigned)number);
 }
 
 bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char_t *path,
@@ -2405,21 +2617,40 @@ bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char
     const CalBuddy *buddy;
     const Session *session;
     CalMessage *message;
+    char_t id[32];
     char_t *text;
 
     if (cal_backend_can_send_photo(backend, index) == FALSE)
         return FALSE;
     buddy = &backend->buddies[index];
     session = i_session(backend, buddy->account);
-    if (i_session_online(session) == FALSE
-        || cal_telegram_send_photo(session->telegram, buddy->handle, path, width, height,
-                                   caption) == FALSE)
+    if (i_session_online(session) == FALSE)
         return FALSE;
+    id[0] = '\0';
+    if (i_is_whatsapp(session->account.protocol) == TRUE)
+    {
+        CalFile file;
+
+        memset(&file, 0, sizeof(file));
+        file.path = path;
+        file.caption = caption;
+        file.width = width;
+        file.height = height;
+        i_own_id(id, sizeof(id));
+        if (cal_whatsapp_send_file(session->whatsapp, buddy->handle, id, &file, TRUE) == FALSE)
+            return FALSE;
+    }
+    else if (cal_telegram_send_photo(session->telegram, buddy->handle, path, width, height,
+                                     caption) == FALSE)
+    {
+        return FALSE;
+    }
     text = cal_text_format("%s%s%s", PHIRAP_PHOTO_LABEL, caption[0] != '\0' ? ": " : "", caption);
     message = i_add_message(backend, index, TRUE, text, NULL);
     cal_text_free(&text);
     if (message != NULL)
     {
+        bstd_sprintf(message->id, sizeof(message->id), "%s", id);
         message->image = cal_text_copy(path);
         message->image_width = width;
         message->image_height = height;
@@ -2441,7 +2672,6 @@ static const char_t *i_file_name(const char_t *path)
 
 bool_t cal_backend_send_file(Backend *backend, const uint32_t index, const CalFile *file)
 {
-    static uint32_t number = 0;
     const CalBuddy *buddy;
     const Session *session;
     CalMessage *message;
@@ -2452,11 +2682,18 @@ bool_t cal_backend_send_file(Backend *backend, const uint32_t index, const CalFi
         return FALSE;
     buddy = &backend->buddies[index];
     session = i_session(backend, buddy->account);
-    number += 1;
-    bstd_sprintf(id, sizeof(id), "own-%lu-%u", (unsigned long)time(NULL), (unsigned)number);
-    if (i_session_online(session) == FALSE
-        || cal_telegram_send_file(session->telegram, buddy->handle, id, file) == FALSE)
+    i_own_id(id, sizeof(id));
+    if (i_session_online(session) == FALSE)
         return FALSE;
+    if (i_is_whatsapp(session->account.protocol) == TRUE)
+    {
+        if (cal_whatsapp_send_file(session->whatsapp, buddy->handle, id, file, FALSE) == FALSE)
+            return FALSE;
+    }
+    else if (cal_telegram_send_file(session->telegram, buddy->handle, id, file) == FALSE)
+    {
+        return FALSE;
+    }
     text = cal_text_format("%s %s%s%s", file->video == TRUE ? "🎬 Video" : "📄 File",
                            i_file_name(file->path), file->caption[0] != '\0' ? ": " : "",
                            file->caption);
@@ -2483,10 +2720,19 @@ bool_t cal_backend_fetch_file(Backend *backend, const uint32_t index, const uint
     found = &backend->buddies[index].messages[message];
     session = i_session(backend, backend->buddies[index].account);
     if (found->remote == NULL || found->remote[0] == '\0' || found->id[0] == '\0'
-        || i_session_online(session) == FALSE
-        || cal_telegram_fetch_file(session->telegram, backend->buddies[index].handle, found->id,
-                                   found->remote) == FALSE)
+        || i_session_online(session) == FALSE)
         return FALSE;
+    if (i_is_whatsapp(session->account.protocol) == TRUE)
+    {
+        if (cal_whatsapp_fetch_file(session->whatsapp, backend->buddies[index].handle, found->id,
+                                    found->remote) == FALSE)
+            return FALSE;
+    }
+    else if (cal_telegram_fetch_file(session->telegram, backend->buddies[index].handle, found->id,
+                                     found->remote) == FALSE)
+    {
+        return FALSE;
+    }
     found->progress = 1;
     return TRUE;
 }
@@ -2815,6 +3061,8 @@ typedef struct _settings_t
     uint32_t spelling;
     bool_t tray;
     bool_t tabs;
+    bool_t apps;
+    bool_t writing;
     uint32_t column;
     uint32_t width[3];
     uint32_t height[3];
@@ -2831,6 +3079,7 @@ static void i_read_settings(Settings *settings)
     settings->rich = TRUE;
     settings->spelling = 3;
     settings->tray = TRUE;
+    settings->apps = TRUE;
     settings->tabs = TRUE;
     settings->column = ekCAL_COLUMN_CHAT;
     if (i_settings_path(path, sizeof(path)) == FALSE)
@@ -2864,6 +3113,10 @@ static void i_read_settings(Settings *settings)
             settings->tabs = line[5] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "show_log=", 9) == 0)
             settings->show_log = line[9] == '0' ? FALSE : TRUE;
+        else if (strncmp(line, "apps=", 5) == 0)
+            settings->apps = line[5] == '0' ? FALSE : TRUE;
+        else if (strncmp(line, "writing=", 8) == 0)
+            settings->writing = line[8] == '1' ? TRUE : FALSE;
         else if (strncmp(line, "tray=", 5) == 0)
             settings->tray = line[5] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "rich=", 5) == 0)
@@ -2890,12 +3143,13 @@ static bool_t i_write_settings(const Settings *settings)
     if (file == NULL)
         return FALSE;
     written = fprintf(file, "show_log=%d\ntext_size=%u\nrich=%d\ntheme=%u\nspelling=%u\ntray=%d\ntabs=%d\n"
-                      "column=%u\n"
+                      "column=%u\napps=%d\nwriting=%d\n"
                       "main_window=%ux%u\nchat_window=%ux%u\ntabs_window=%ux%u\n",
                       settings->show_log == TRUE ? 1 : 0, (unsigned int)settings->text_size,
                       settings->rich == TRUE ? 1 : 0, (unsigned int)settings->theme,
                       (unsigned int)settings->spelling, settings->tray == TRUE ? 1 : 0,
                       settings->tabs == TRUE ? 1 : 0, (unsigned int)settings->column,
+                      settings->apps == TRUE ? 1 : 0, settings->writing == TRUE ? 1 : 0,
                       (unsigned int)settings->width[ekCAL_WINDOW_MAIN],
                       (unsigned int)settings->height[ekCAL_WINDOW_MAIN],
                       (unsigned int)settings->width[ekCAL_WINDOW_CHAT],
@@ -2955,6 +3209,40 @@ bool_t cal_settings_set_rich(const bool_t rich)
 
     i_read_settings(&settings);
     settings.rich = rich;
+    return i_write_settings(&settings);
+}
+
+bool_t cal_settings_apps(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.apps;
+}
+
+bool_t cal_settings_set_apps(const bool_t apps)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.apps = apps;
+    return i_write_settings(&settings);
+}
+
+bool_t cal_settings_writing(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.writing;
+}
+
+bool_t cal_settings_set_writing(const bool_t writing)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.writing = writing;
     return i_write_settings(&settings);
 }
 

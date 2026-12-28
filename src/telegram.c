@@ -1866,6 +1866,78 @@ static void i_request_user(struct TdJson *client, const char_t *json)
     td_json_client_send(client, request);
 }
 
+static void i_typing_event(TelegramBackend *backend, const char_t *chat_id, const char_t *name,
+                           const uint32_t kind)
+{
+    CalTelegramEvent event;
+
+    if (i_queue_is_busy(backend) == TRUE)
+        return;
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_TYPING;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", chat_id);
+    bstd_sprintf(event.name, sizeof(event.name), "%s", name);
+    event.width = kind;
+    i_push_event(backend, &event);
+}
+
+static void i_process_action(TelegramBackend *backend, struct TdJson *client, const char_t *json)
+{
+    const char_t *object = i_json_space(json);
+    const char_t *action = i_member_object(object, "action");
+    const char_t *sender = i_member_object(object, "sender_id");
+    char_t type[64];
+    char_t chat_id[32];
+    char_t user_id[32];
+    char_t request[192];
+    uint32_t kind = 0;
+
+    if (action == NULL || i_member_string(action, "@type", type, sizeof(type)) == FALSE
+        || i_member_string(object, "chat_id", chat_id, sizeof(chat_id)) == FALSE)
+        return;
+    if (strcmp(type, "chatActionTyping") == 0)
+        kind = 1;
+    else if (strcmp(type, "chatActionRecordingVoiceNote") == 0)
+        kind = 2;
+    else if (strcmp(type, "chatActionCancel") != 0)
+        return;
+    if (kind == 0 || chat_id[0] != '-')
+    {
+        i_typing_event(backend, chat_id, "", kind);
+        return;
+    }
+    if (sender == NULL || i_member_string(sender, "user_id", user_id, sizeof(user_id)) == FALSE)
+    {
+        i_typing_event(backend, chat_id, "Someone", kind);
+        return;
+    }
+    bstd_sprintf(request, sizeof(request),
+                 "{\"@type\":\"getUser\",\"user_id\":%s,\"@extra\":\"typing%u:%s\"}", user_id,
+                 (unsigned)kind, chat_id);
+    td_json_client_send(client, request);
+}
+
+static bool_t i_process_writer(TelegramBackend *backend, const char_t *json)
+{
+    const char_t *object = i_json_space(json);
+    char_t extra[64];
+    char_t first[48];
+    char_t *name;
+
+    if (i_member_string(object, "@extra", extra, sizeof(extra)) == FALSE
+        || strncmp(extra, "typing", 6) != 0 || (extra[6] != '1' && extra[6] != '2')
+        || extra[7] != ':')
+        return FALSE;
+    name = i_member_text(object, "first_name");
+    first[0] = '\0';
+    if (name != NULL && strlen(name) < sizeof(first))
+        bstd_sprintf(first, sizeof(first), "%s", name);
+    cal_text_free(&name);
+    i_typing_event(backend, extra + 8, first[0] != '\0' ? first : "Someone",
+                   (uint32_t)(extra[6] - '0'));
+    return TRUE;
+}
+
 static void i_process_response(TelegramBackend *backend, struct TdJson *client,
                                const char_t *json)
 {
@@ -1940,7 +2012,12 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
         }
     }
     else if (strcmp(type, "user") == 0)
-        i_process_seen(backend, json, "id");
+    {
+        if (i_process_writer(backend, json) == FALSE)
+            i_process_seen(backend, json, "id");
+    }
+    else if (strcmp(type, "updateChatAction") == 0)
+        i_process_action(backend, client, json);
     else if (strcmp(type, "updateUserStatus") == 0)
         i_process_seen(backend, json, "user_id");
     else if (strcmp(type, "updateChatLastMessage") == 0)
@@ -2112,6 +2189,19 @@ static void i_send_chat(struct TdJson *client, const CalTelegramOut *item)
     td_json_client_send(client, request);
 }
 
+static void i_send_writing(struct TdJson *client, const CalTelegramOut *item)
+{
+    char_t chat_id[256];
+    char_t request[400];
+
+    i_json_escape(chat_id, sizeof(chat_id), item->jid);
+    bstd_sprintf(request, sizeof(request),
+                 "{\"@type\":\"sendChatAction\",\"@extra\":\"action\",\"chat_id\":\"%s\","
+                 "\"action\":{\"@type\":\"%s\"}}",
+                 chat_id, item->width == 1 ? "chatActionTyping" : "chatActionCancel");
+    td_json_client_send(client, request);
+}
+
 static void i_process_outgoing(TelegramBackend *backend, struct TdJson *client)
 {
     CalTelegramOut item;
@@ -2128,6 +2218,8 @@ static void i_process_outgoing(TelegramBackend *backend, struct TdJson *client)
             i_send_file(client, &item);
         else if (item.type == ekCAL_TG_OUT_FETCH)
             i_send_fetch(client, &item);
+        else if (item.type == ekCAL_TG_OUT_WRITING)
+            i_send_writing(client, &item);
         cal_text_free(&item.body);
         cal_text_free(&item.path);
     }
@@ -2437,6 +2529,19 @@ bool_t cal_telegram_fetch_file(TelegramBackend *backend, const char_t *chat_id, 
         return TRUE;
     cal_text_free(&item.path);
     return FALSE;
+}
+
+bool_t cal_telegram_writing(TelegramBackend *backend, const char_t *chat_id, const bool_t writing)
+{
+    CalTelegramOut item;
+
+    if (cal_telegram_available() == FALSE || cal_telegram_is_connected(backend) == FALSE)
+        return FALSE;
+    memset(&item, 0, sizeof(item));
+    item.type = ekCAL_TG_OUT_WRITING;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    item.width = writing == TRUE ? 1 : 0;
+    return i_push_out(backend, &item);
 }
 
 bool_t cal_telegram_set_status(TelegramBackend *backend, const cal_status_t status,

@@ -13,6 +13,13 @@ typedef enum _cal_wa_event_type_t
     ekCAL_WA_EVENT_MESSAGE,
     ekCAL_WA_EVENT_CONNECTION,
     ekCAL_WA_EVENT_UNDELIVERED,
+    ekCAL_WA_EVENT_IMAGE,
+    ekCAL_WA_EVENT_FILE,
+    ekCAL_WA_EVENT_PROGRESS,
+    ekCAL_WA_EVENT_MEDIA_FAILED,
+    ekCAL_WA_EVENT_TYPING,
+    ekCAL_WA_EVENT_SEEN,
+    ekCAL_WA_EVENT_AVATAR,
     ekCAL_WA_EVENT_CODE,
     ekCAL_WA_EVENT_READY,
     ekCAL_WA_EVENT_FAILED
@@ -28,6 +35,12 @@ typedef struct _cal_wa_event_t
     uint32_t side;
     uint64_t when;
     bool_t own;
+    char_t id[32];
+    char_t *remote;
+    uint64_t size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t progress;
 } CalWhatsappEvent;
 
 WhatsappBackend *cal_whatsapp_create(void);
@@ -37,6 +50,13 @@ bool_t cal_whatsapp_connect(WhatsappBackend *backend, const char_t *folder, cons
 bool_t cal_whatsapp_is_connected(const WhatsappBackend *backend);
 bool_t cal_whatsapp_pop_event(WhatsappBackend *backend, CalWhatsappEvent *event);
 bool_t cal_whatsapp_send(WhatsappBackend *backend, const char_t *jid, const char_t *text);
+bool_t cal_whatsapp_send_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                              const CalFile *file, const bool_t photo);
+bool_t cal_whatsapp_fetch_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                               const char_t *remote);
+bool_t cal_whatsapp_attend(WhatsappBackend *backend, const char_t *jid);
+bool_t cal_whatsapp_writing(WhatsappBackend *backend, const char_t *jid, const bool_t writing);
+bool_t cal_whatsapp_want_avatar(WhatsappBackend *backend, const char_t *jid);
 void cal_whatsapp_logout(WhatsappBackend *backend);
 void cal_whatsapp_disconnect(WhatsappBackend *backend);
 

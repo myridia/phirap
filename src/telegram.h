@@ -23,7 +23,8 @@ typedef enum _cal_tg_event_type_t
     ekCAL_TG_EVENT_FILE,
     ekCAL_TG_EVENT_PROGRESS,
     ekCAL_TG_EVENT_SEEN,
-    ekCAL_TG_EVENT_LAST
+    ekCAL_TG_EVENT_LAST,
+    ekCAL_TG_EVENT_TYPING
 } cal_tg_event_type_t;
 
 typedef enum _cal_tg_out_type_t
@@ -32,7 +33,8 @@ typedef enum _cal_tg_out_type_t
     ekCAL_TG_OUT_CHAT,
     ekCAL_TG_OUT_PHOTO,
     ekCAL_TG_OUT_FILE,
-    ekCAL_TG_OUT_FETCH
+    ekCAL_TG_OUT_FETCH,
+    ekCAL_TG_OUT_WRITING
 } cal_tg_out_type_t;
 
 typedef struct _cal_tg_event_t
@@ -87,6 +89,7 @@ bool_t cal_telegram_send_file(TelegramBackend *backend, const char_t *chat_id, c
                               const CalFile *file);
 bool_t cal_telegram_fetch_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
                                const char_t *remote);
+bool_t cal_telegram_writing(TelegramBackend *backend, const char_t *chat_id, const bool_t writing);
 bool_t cal_telegram_set_status(TelegramBackend *backend, const cal_status_t status,
                                const char_t *text);
 bool_t cal_telegram_add_buddy(TelegramBackend *backend, const char_t *chat_id,

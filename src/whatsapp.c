@@ -14,7 +14,7 @@
 #else
 #define CAL_WA_HELPER "phirap-whatsapp"
 #endif
-#define CAL_WA_FIELDS 8
+#define CAL_WA_FIELDS 12
 #define CAL_WA_READ 4096
 #define CAL_WA_LINE_MAX 4194304
 
@@ -143,20 +143,25 @@ static bool_t i_write(WhatsappBackend *backend, const char_t *text)
     return TRUE;
 }
 
-static bool_t i_write_line(WhatsappBackend *backend, const char_t *command, const char_t *first,
-                           const char_t *second)
+static bool_t i_write_line(WhatsappBackend *backend, const char_t **fields, const uint32_t count)
 {
-    char_t *one = i_escape(first);
-    char_t *two = i_escape(second);
-    char_t *line = NULL;
+    char_t *line = cal_text_copy("");
     bool_t written = FALSE;
+    uint32_t i;
 
-    if (one != NULL && two != NULL)
-        line = cal_text_format("%s\t%s\t%s\n", command, one, two);
+    for (i = 0; i < count && line != NULL; i += 1)
+    {
+        char_t *field = i_escape(fields[i]);
+        char_t *longer = NULL;
+
+        if (field != NULL)
+            longer = cal_text_format("%s%s%s", line, field, i + 1 < count ? "\t" : "\n");
+        cal_text_free(&field);
+        cal_text_free(&line);
+        line = longer;
+    }
     if (line != NULL)
         written = i_write(backend, line);
-    cal_text_free(&one);
-    cal_text_free(&two);
     cal_text_free(&line);
     return written;
 }
@@ -183,6 +188,7 @@ static void i_push_event(WhatsappBackend *backend, CalWhatsappEvent *event)
         if (stopping == TRUE)
         {
             cal_text_free(&event->body);
+            cal_text_free(&event->remote);
             return;
         }
         bthread_sleep(20);
@@ -294,6 +300,62 @@ static void i_process_line(WhatsappBackend *backend, char_t *line)
         event.body = cal_text_copy(fields[5]);
         if (event.body == NULL)
             return;
+        if (count >= 12)
+        {
+            i_copy_name(event.id, sizeof(event.id), fields[6]);
+            event.remote = cal_text_copy(fields[7]);
+            event.size = (uint64_t)strtoull(fields[8], NULL, 10);
+            event.width = (uint32_t)strtoul(fields[9], NULL, 10);
+            event.height = (uint32_t)strtoul(fields[10], NULL, 10);
+            event.progress = strcmp(fields[11], "1") == 0 ? 1 : 0;
+        }
+    }
+    else if ((strcmp(fields[0], "image") == 0 || strcmp(fields[0], "file") == 0) && count >= 4)
+    {
+        event.type = fields[0][0] == 'i' ? ekCAL_WA_EVENT_IMAGE : ekCAL_WA_EVENT_FILE;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        i_copy_name(event.id, sizeof(event.id), fields[2]);
+        event.body = cal_text_copy(fields[3]);
+        if (event.body == NULL)
+            return;
+    }
+    else if (strcmp(fields[0], "progress") == 0 && count >= 4)
+    {
+        event.type = ekCAL_WA_EVENT_PROGRESS;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        i_copy_name(event.id, sizeof(event.id), fields[2]);
+        event.progress = (uint32_t)strtoul(fields[3], NULL, 10);
+        if (event.progress == 0 || event.progress > 99)
+            return;
+    }
+    else if (strcmp(fields[0], "mediafailed") == 0 && count >= 4)
+    {
+        event.type = ekCAL_WA_EVENT_MEDIA_FAILED;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        i_copy_name(event.id, sizeof(event.id), fields[2]);
+        i_copy_name(event.text, sizeof(event.text), fields[3]);
+    }
+    else if (strcmp(fields[0], "typing") == 0 && count >= 4)
+    {
+        event.type = ekCAL_WA_EVENT_TYPING;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        i_copy_name(event.name, sizeof(event.name), fields[2]);
+        event.progress = (uint32_t)strtoul(fields[3], NULL, 10);
+    }
+    else if (strcmp(fields[0], "seen") == 0 && count >= 4)
+    {
+        event.type = ekCAL_WA_EVENT_SEEN;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        event.own = strcmp(fields[2], "1") == 0 ? TRUE : FALSE;
+        event.when = (uint64_t)strtoull(fields[3], NULL, 10);
+    }
+    else if (strcmp(fields[0], "avatar") == 0 && count >= 3)
+    {
+        event.type = ekCAL_WA_EVENT_AVATAR;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        if (strlen(fields[2]) >= sizeof(event.text))
+            return;
+        bstd_sprintf(event.text, sizeof(event.text), "%s", fields[2]);
     }
     else if (strcmp(fields[0], "undelivered") == 0 && count >= 2)
     {
@@ -375,7 +437,10 @@ static void i_clear_events(WhatsappBackend *backend)
     CalWhatsappEvent event;
 
     while (cal_whatsapp_pop_event(backend, &event) == TRUE)
+    {
         cal_text_free(&event.body);
+        cal_text_free(&event.remote);
+    }
 }
 
 static void i_stop(WhatsappBackend *backend, const char_t *command)
@@ -423,6 +488,7 @@ bool_t cal_whatsapp_available(void)
 bool_t cal_whatsapp_connect(WhatsappBackend *backend, const char_t *folder, const bool_t login)
 {
     char_t command[2400];
+    const char_t *fields[3];
 
     if (backend == NULL || folder == NULL || folder[0] == '\0')
         return FALSE;
@@ -435,7 +501,10 @@ bool_t cal_whatsapp_connect(WhatsappBackend *backend, const char_t *folder, cons
     backend->stopping = FALSE;
     backend->connected = FALSE;
     backend->thread = bthread_create(i_thread_main, backend, WhatsappBackend);
-    return i_write_line(backend, "start", folder, login == TRUE ? "login" : "run");
+    fields[0] = "start";
+    fields[1] = folder;
+    fields[2] = login == TRUE ? "login" : "run";
+    return i_write_line(backend, fields, 3);
 }
 
 bool_t cal_whatsapp_is_connected(const WhatsappBackend *backend)
@@ -469,9 +538,87 @@ bool_t cal_whatsapp_pop_event(WhatsappBackend *backend, CalWhatsappEvent *event)
 
 bool_t cal_whatsapp_send(WhatsappBackend *backend, const char_t *jid, const char_t *text)
 {
+    const char_t *fields[3];
+
     if (cal_whatsapp_is_connected(backend) == FALSE)
         return FALSE;
-    return i_write_line(backend, "send", jid, text);
+    fields[0] = "send";
+    fields[1] = jid;
+    fields[2] = text;
+    return i_write_line(backend, fields, 3);
+}
+
+bool_t cal_whatsapp_send_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                              const CalFile *file, const bool_t photo)
+{
+    const char_t *fields[9];
+    char_t width[16];
+    char_t height[16];
+    char_t seconds[16];
+
+    if (cal_whatsapp_is_connected(backend) == FALSE)
+        return FALSE;
+    bstd_sprintf(width, sizeof(width), "%u", (unsigned)file->width);
+    bstd_sprintf(height, sizeof(height), "%u", (unsigned)file->height);
+    bstd_sprintf(seconds, sizeof(seconds), "%u", (unsigned)file->seconds);
+    fields[0] = "media";
+    fields[1] = jid;
+    fields[2] = id;
+    fields[3] = photo == TRUE ? "photo" : file->video == TRUE ? "video" : "file";
+    fields[4] = file->path;
+    fields[5] = width;
+    fields[6] = height;
+    fields[7] = seconds;
+    fields[8] = file->caption;
+    return i_write_line(backend, fields, 9);
+}
+
+bool_t cal_whatsapp_fetch_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
+                               const char_t *remote)
+{
+    const char_t *fields[4];
+
+    if (cal_whatsapp_is_connected(backend) == FALSE)
+        return FALSE;
+    fields[0] = "fetch";
+    fields[1] = jid;
+    fields[2] = id;
+    fields[3] = remote;
+    return i_write_line(backend, fields, 4);
+}
+
+bool_t cal_whatsapp_attend(WhatsappBackend *backend, const char_t *jid)
+{
+    const char_t *fields[2];
+
+    if (cal_whatsapp_is_connected(backend) == FALSE)
+        return FALSE;
+    fields[0] = "attend";
+    fields[1] = jid;
+    return i_write_line(backend, fields, 2);
+}
+
+bool_t cal_whatsapp_writing(WhatsappBackend *backend, const char_t *jid, const bool_t writing)
+{
+    const char_t *fields[3];
+
+    if (cal_whatsapp_is_connected(backend) == FALSE)
+        return FALSE;
+    fields[0] = "writing";
+    fields[1] = jid;
+    fields[2] = writing == TRUE ? "1" : "0";
+    return i_write_line(backend, fields, 3);
+}
+
+bool_t cal_whatsapp_want_avatar(WhatsappBackend *backend, const char_t *jid)
+{
+    const char_t *fields[2];
+
+    if (cal_whatsapp_is_connected(backend) == FALSE)
+        return FALSE;
+    fields[0] = "avatar";
+    fields[1] = jid;
+    return i_write_line(backend, fields, 2);
 }
 
 void cal_whatsapp_logout(WhatsappBackend *backend)
