@@ -120,6 +120,7 @@ Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use
 - `.github/workflows/{linux,mac,windows}.yml` — reusable platform build and release workflows with optional `tag`
 - `plan.md` — saved implementation plan and roadmap
 - `phirap.svg` — project logo
+- `phirap-small.svg` — the head only, used for the app and tray icons
 
 ## Backend plan
 
