@@ -206,7 +206,7 @@ i_install_all() {
     Linux)
       if command -v apt-get >/dev/null 2>&1; then
         sudo apt-get update
-        sudo apt-get install -y build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf
+        sudo apt-get install -y build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev
         run_task 3 install_nappgui_linux.sh
       else
         printf "Install NAppGUI, libstrophe, TDLib, libcurl, cJSON, OpenSSL, Expat, zlib and pkg-config manually.\n"

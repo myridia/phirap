@@ -4,6 +4,8 @@
 #include <nappgui.h>
 
 #define PHIRAP_MAX_TEXT 512
+#define PHIRAP_PROGRESS_FAILED 255
+#define PHIRAP_PHOTO_LABEL "📷 Photo"
 #define PHIRAP_MAX_MESSAGES 1024
 #define PHIRAP_MAX_BUDDIES 512
 #define PHIRAP_MAX_ACCOUNTS 16
@@ -16,6 +18,12 @@ typedef enum _cal_status_t
     ekCAL_OFFLINE
 } cal_status_t;
 
+typedef enum _cal_window_t
+{
+    ekCAL_WINDOW_MAIN = 0,
+    ekCAL_WINDOW_CHAT
+} cal_window_t;
+
 typedef enum _cal_event_type_t
 {
     ekCAL_EVENT_MESSAGE = 0,
@@ -23,11 +31,31 @@ typedef enum _cal_event_type_t
     ekCAL_EVENT_CONNECTION
 } cal_event_type_t;
 
+typedef struct _cal_file_t
+{
+    const char_t *path;
+    const char_t *caption;
+    uint64_t size;
+    bool_t video;
+    uint32_t seconds;
+    uint32_t width;
+    uint32_t height;
+} CalFile;
+
 typedef struct _cal_message_t
 {
     char_t time[16];
     char_t sender[64];
-    char_t text[PHIRAP_MAX_TEXT];
+    char_t *text;
+    char_t *marks;
+    char_t *image;
+    uint32_t image_width;
+    uint32_t image_height;
+    char_t *file;
+    char_t *remote;
+    uint64_t size;
+    uint32_t progress;
+    char_t id[32];
     bool_t own;
 } CalMessage;
 
@@ -43,6 +71,9 @@ typedef struct _cal_buddy_t
     uint32_t message_size;
     char_t photo[256];
     uint32_t photo_version;
+    uint32_t image_version;
+    uint32_t chat_width;
+    uint32_t chat_height;
 } CalBuddy;
 
 typedef struct _cal_event_t
@@ -105,6 +136,14 @@ uint32_t cal_backend_buddy_account(const Backend *backend, uint32_t index);
 bool_t cal_backend_add_buddy(Backend *backend, uint32_t account, const char_t *name,
                              const char_t *handle);
 bool_t cal_backend_send(Backend *backend, uint32_t buddy, const char_t *text);
+bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index);
+bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char_t *path,
+                              const uint32_t width, const uint32_t height, const char_t *caption);
+bool_t cal_backend_send_file(Backend *backend, const uint32_t index, const CalFile *file);
+bool_t cal_backend_fetch_file(Backend *backend, const uint32_t index, const uint32_t message);
+bool_t cal_backend_sent_photo_path(char_t *path, const uint32_t size);
+bool_t cal_backend_set_chat_size(Backend *backend, const uint32_t index, const uint32_t width,
+                                 const uint32_t height);
 uint32_t cal_backend_message_count(const Backend *backend, uint32_t buddy);
 const CalMessage *cal_backend_message(const Backend *backend, uint32_t buddy, uint32_t index);
 bool_t cal_backend_set_status(Backend *backend, cal_status_t status, const char_t *text);
@@ -125,5 +164,13 @@ bool_t cal_settings_show_log(void);
 bool_t cal_settings_set_show_log(const bool_t show);
 uint32_t cal_settings_text_size(void);
 bool_t cal_settings_set_text_size(const uint32_t size);
+bool_t cal_settings_rich(void);
+bool_t cal_settings_set_rich(const bool_t rich);
+uint32_t cal_settings_theme(void);
+bool_t cal_settings_set_theme(const uint32_t theme);
+uint32_t cal_settings_spelling(void);
+bool_t cal_settings_set_spelling(const uint32_t languages);
+bool_t cal_settings_window_size(const cal_window_t window, uint32_t *width, uint32_t *height);
+bool_t cal_settings_set_window_size(const cal_window_t window, const uint32_t width, const uint32_t height);
 
 #endif

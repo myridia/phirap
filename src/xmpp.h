@@ -41,6 +41,7 @@ typedef struct _cal_xmpp_event_t
     char_t name[64];
     char_t jid[128];
     char_t text[256];
+    char_t *body;
     cal_status_t status;
 } CalXmppEvent;
 
@@ -50,6 +51,7 @@ typedef struct _cal_xmpp_out_t
     char_t name[64];
     char_t jid[128];
     char_t text[256];
+    char_t *body;
     cal_status_t status;
 } CalXmppOut;
 

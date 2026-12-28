@@ -1,13 +1,22 @@
 #include "gui.h"
 
 #include "backend.h"
+#include "drop.h"
 #include "emotions.h"
+#include "link.h"
+#include "mp4.h"
+#include "spell.h"
+#include "text.h"
+#include "theme.h"
+#include "webp.h"
 
 #include <nappgui.h>
 #include <core/coreall.h>
+#include <osbs/bfile.h>
 #include <sewer/bstd.h>
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -21,7 +30,20 @@
 #define CAL_PHOTO_SIZE 36
 #define CAL_PHOTO_MAX_BYTES 1048576
 #define CAL_PHOTO_MAX_SIDE 4096
+#define CAL_PICTURES 40
+#define CAL_PICTURE_SIZE 300
+#define CAL_PICTURE_MAX_BYTES 10485760
+#define CAL_PICTURE_MAX_SIDE 9000
+#define CAL_CAPTION_MAX 1000
+#define CAL_FILE_MAX_BYTES 2097152000u
 #define CAL_NO_ROW UINT32_MAX
+#define CAL_CHAT_WIDTH 480
+#define CAL_MAX_SPANS 96
+#define CAL_MAX_WORD 250
+#define CAL_LINK_SIZE 2048
+#define CAL_BUBBLE_MARGIN 10
+#define CAL_BUBBLE_PADDING 10
+#define CAL_SCROLLBAR 16
 #define CAL_EMOTION_COLUMNS 9
 #define CAL_EMOTION_ROWS 6
 #define CAL_EMOTION_CELL 48
@@ -38,11 +60,47 @@ typedef struct _protocolform_t ProtocolForm;
 typedef struct _telegramlogin_t TelegramLogin;
 typedef struct _telegramedit_t TelegramEdit;
 typedef struct _emotionform_t EmotionForm;
+typedef struct _photoform_t PhotoForm;
 
 static void i_build_menu(App *app);
 static void i_refresh_accounts_menu(App *app);
 static const char_t *i_protocol_name(const char_t *protocol);
 static uint32_t i_protocol_index(const char_t *protocol);
+
+typedef struct _span_t
+{
+    uint32_t start;
+    uint32_t end;
+    uint32_t style;
+    const char_t *url;
+    uint32_t url_length;
+} Span;
+
+typedef struct _run_t
+{
+    real32_t x;
+    real32_t y;
+    real32_t width;
+    uint32_t start;
+    uint32_t length;
+    uint32_t style;
+    bool_t link;
+} Run;
+
+typedef struct _bubble_t
+{
+    real32_t x;
+    real32_t y;
+    real32_t width;
+    real32_t height;
+    real32_t text_top;
+    real32_t image_width;
+    real32_t image_height;
+    uint32_t first;
+    uint32_t count;
+    bool_t image;
+    bool_t file;
+} Bubble;
 
 struct _chat_t
 {
@@ -50,10 +108,30 @@ struct _chat_t
     Window *window;
     View *header;
     TextView *text;
+    View *rich;
+    Panel *body;
+    Menu *menu;
+    Bubble *bubbles;
+    uint32_t bubble_count;
+    Run *runs;
+    uint32_t run_count;
+    uint32_t run_size;
+    real32_t rich_width;
+    real32_t rich_height;
+    real32_t line_height;
+    real32_t shown_width;
+    char_t *dropped;
+    S2Df opened;
+    real32_t scale;
+    bool_t resize;
+    uint32_t menu_message;
+    char_t menu_link[CAL_LINK_SIZE];
+    char_t hover_link[CAL_LINK_SIZE];
     Edit *input;
     uint32_t index;
     uint32_t account;
     uint32_t rendered;
+    uint32_t image_version;
     char_t handle[128];
 };
 
@@ -114,6 +192,11 @@ struct _settingsform_t
     Window *window;
     Button *show_log;
     PopUp *text_size;
+    PopUp *style;
+    PopUp *theme;
+    Button *spelling[CAL_SPELL_LANGUAGES];
+    Cell *restart;
+    bool_t restart_now;
     Label *result;
 };
 
@@ -170,6 +253,22 @@ struct _emotionform_t
     uint32_t picked;
 };
 
+struct _photoform_t
+{
+    Window *window;
+    Edit *caption;
+    Label *result;
+    char_t *text;
+};
+
+typedef struct _picture_t
+{
+    char_t *path;
+    Image *image;
+    uint32_t width;
+    uint32_t used;
+} Picture;
+
 typedef struct _photo_t
 {
     Image *image;
@@ -182,9 +281,17 @@ struct _app_t
     View *list;
     Font *list_font;
     Font *list_small;
+    Font *rich_fonts[4];
+    bool_t rich;
+    bool_t restart;
+    S2Df opened;
+    real32_t scale;
+    Chat *copy_chat;
     uint32_t selected;
     uint32_t hover;
     Photo photos[PHIRAP_MAX_BUDDIES];
+    Picture pictures[CAL_PICTURES];
+    uint32_t picture_clock;
     Edit *filter;
     Label *status;
     PopUp *status_popup;
@@ -219,6 +326,16 @@ static void i_set_text_size(const uint32_t size)
         font_destroy(&i_ui_font);
     if (i_scale > 1.f)
         i_ui_font = font_system(font_regular_size() * i_scale, 0);
+}
+
+static color_t i_page_color(void)
+{
+    return gui_alt_color(color_rgb(255, 255, 255), color_rgb(36, 36, 40));
+}
+
+static color_t i_soft_color(void)
+{
+    return gui_alt_color(color_rgb(95, 95, 100), color_rgb(175, 175, 182));
 }
 
 static real32_t i_large_size(void)
@@ -305,6 +422,39 @@ static void i_window_size(Window *window, const real32_t width, const real32_t h
     if (i_scale > 1.f && screen.height > 0 && scaled_height > screen.height * 0.85f)
         scaled_height = screen.height * 0.85f;
     window_client_size(window, s2df(scaled_width, scaled_height));
+}
+
+static bool_t i_good_size(const uint32_t width, const uint32_t height)
+{
+    return width >= 200 && width <= 10000 && height >= 200 && height <= 10000 ? TRUE : FALSE;
+}
+
+static void i_saved_size(Window *window, const uint32_t width, const uint32_t height)
+{
+    S2Df screen = gui_resolution();
+    S2Df size = s2df((real32_t)width * i_scale, (real32_t)height * i_scale);
+
+    if (screen.width > 0 && size.width > screen.width * 0.95f)
+        size.width = screen.width * 0.95f;
+    if (screen.height > 0 && size.height > screen.height * 0.9f)
+        size.height = screen.height * 0.9f;
+    window_client_size(window, size);
+}
+
+static bool_t i_changed_size(const Window *window, const S2Df opened, const real32_t scale,
+                             uint32_t *width, uint32_t *height)
+{
+    S2Df size;
+
+    if (window == NULL || scale <= 0 || window_get_maximize(window) == TRUE)
+        return FALSE;
+    size = window_get_client_size(window);
+    if (size.width < opened.width + 2 && size.width > opened.width - 2
+        && size.height < opened.height + 2 && size.height > opened.height - 2)
+        return FALSE;
+    *width = (uint32_t)(size.width / scale + 0.5f);
+    *height = (uint32_t)(size.height / scale + 0.5f);
+    return i_good_size(*width, *height);
 }
 
 static uint32_t i_row_height(void)
@@ -645,6 +795,29 @@ static uint32_t i_chat_index(App *app, Chat *chat)
     return PHIRAP_MAX_BUDDIES;
 }
 
+static void i_free_chat(App *app, Chat **chat)
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    if (app->copy_chat == *chat)
+        app->copy_chat = NULL;
+    if (app->focus_chat == *chat)
+        app->focus_chat = NULL;
+    if ((*chat)->menu != NULL)
+        menu_destroy(&(*chat)->menu);
+    if (i_changed_size((*chat)->window, (*chat)->opened, (*chat)->scale, &width, &height) == TRUE)
+    {
+        cal_backend_set_chat_size(app->backend, i_chat_index(app, *chat), width, height);
+        cal_settings_set_window_size(ekCAL_WINDOW_CHAT, width, height);
+    }
+    window_destroy(&(*chat)->window);
+    free((*chat)->bubbles);
+    free((*chat)->runs);
+    cal_text_free(&(*chat)->dropped);
+    heap_delete(chat, Chat);
+}
+
 static void i_remove_chat(App *app, Chat *chat)
 {
     uint32_t i;
@@ -657,8 +830,7 @@ static void i_remove_chat(App *app, Chat *chat)
         if (app->chats[i] == chat)
         {
             i_release_log(app, chat->window);
-            window_destroy(&chat->window);
-            heap_delete(&app->chats[i], Chat);
+            i_free_chat(app, &app->chats[i]);
             return;
         }
     }
@@ -771,7 +943,8 @@ static uint32_t i_big_endian(const byte_t *data, const uint32_t size)
     return value;
 }
 
-static bool_t i_photo_is_complete(const byte_t *data, const uint32_t size)
+static bool_t i_photo_is_complete(const byte_t *data, const uint32_t size, const uint32_t max_side,
+                                  const uint32_t tail)
 {
     static const byte_t png[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
     uint32_t width = 0;
@@ -815,14 +988,13 @@ static bool_t i_photo_is_complete(const byte_t *data, const uint32_t size)
                 return FALSE;
             pos += 2 + length;
         }
-        for (i = size - 64; i + 1 < size; i += 1)
+        for (i = tail < size ? size - tail : 0; i + 1 < size; i += 1)
         {
             if (data[i] == 0xFF && data[i + 1] == 0xD9)
                 ended = TRUE;
         }
     }
-    return ended == TRUE && width > 0 && height > 0 && width <= CAL_PHOTO_MAX_SIDE
-                   && height <= CAL_PHOTO_MAX_SIDE
+    return ended == TRUE && width > 0 && height > 0 && width <= max_side && height <= max_side
                ? TRUE : FALSE;
 }
 
@@ -835,7 +1007,7 @@ static Image *i_load_photo(const char_t *path)
     if (buffer == NULL)
         return NULL;
     if (buffer_size(buffer) <= CAL_PHOTO_MAX_BYTES
-        && i_photo_is_complete(buffer_data(buffer), buffer_size(buffer)) == TRUE)
+        && i_photo_is_complete(buffer_data(buffer), buffer_size(buffer), CAL_PHOTO_MAX_SIDE, 64) == TRUE)
         image = image_from_data(buffer_data(buffer), buffer_size(buffer));
     buffer_destroy(&buffer);
 
@@ -860,6 +1032,90 @@ static Image *i_load_photo(const char_t *path)
         image_destroy(&image);
     }
     return result;
+}
+
+static Image *i_load_picture(const char_t *path, const bool_t own, const real32_t max_width,
+                             const real32_t max_height, uint32_t *width, uint32_t *height)
+{
+    Buffer *buffer = NULL;
+    Image *image = NULL;
+
+    *width = 0;
+    *height = 0;
+    if (path == NULL || path[0] == '\0' || hfile_exists(path, NULL) == FALSE)
+        return NULL;
+    buffer = hfile_buffer(path, NULL);
+    if (buffer == NULL)
+        return NULL;
+    if (buffer_size(buffer) <= CAL_PICTURE_MAX_BYTES
+        && i_photo_is_complete(buffer_data(buffer), buffer_size(buffer),
+                               own == TRUE ? CAL_PICTURE_MAX_SIDE : CAL_PHOTO_MAX_SIDE,
+                               own == TRUE ? buffer_size(buffer) / 2 : 64) == TRUE)
+        image = image_from_data(buffer_data(buffer), buffer_size(buffer));
+    buffer_destroy(&buffer);
+    if (image == NULL)
+        return NULL;
+
+    *width = image_width(image);
+    *height = image_height(image);
+    if (*width == 0 || *height == 0)
+    {
+        image_destroy(&image);
+        return NULL;
+    }
+    if ((real32_t)*width > max_width || (real32_t)*height > max_height)
+    {
+        real32_t scale_x = max_width / (real32_t)*width;
+        real32_t scale_y = max_height / (real32_t)*height;
+        real32_t scale = scale_x < scale_y ? scale_x : scale_y;
+        uint32_t new_width = (uint32_t)((real32_t)*width * scale);
+        uint32_t new_height = (uint32_t)((real32_t)*height * scale);
+        Image *smaller = image_scale(image, new_width > 0 ? new_width : 1,
+                                     new_height > 0 ? new_height : 1);
+
+        image_destroy(&image);
+        image = smaller;
+    }
+    return image;
+}
+
+static void i_free_picture(Picture *picture)
+{
+    if (picture->image != NULL)
+        image_destroy(&picture->image);
+    cal_text_free(&picture->path);
+    memset(picture, 0, sizeof(*picture));
+}
+
+static const Image *i_picture(App *app, const CalMessage *message, const real32_t width,
+                              const real32_t height)
+{
+    Picture *oldest = &app->pictures[0];
+    uint32_t real_width;
+    uint32_t real_height;
+    uint32_t i;
+
+    app->picture_clock += 1;
+    for (i = 0; i < CAL_PICTURES; i += 1)
+    {
+        Picture *picture = &app->pictures[i];
+
+        if (picture->path != NULL && picture->width == (uint32_t)width
+            && strcmp(picture->path, message->image) == 0)
+        {
+            picture->used = app->picture_clock;
+            return picture->image;
+        }
+        if (picture->used < oldest->used)
+            oldest = picture;
+    }
+    i_free_picture(oldest);
+    oldest->path = cal_text_copy(message->image);
+    oldest->width = (uint32_t)width;
+    oldest->used = app->picture_clock;
+    oldest->image = i_load_picture(message->image, message->own, width, height, &real_width,
+                                   &real_height);
+    return oldest->image;
 }
 
 static const Image *i_buddy_photo(App *app, const uint32_t index, const CalBuddy *buddy)
@@ -975,13 +1231,13 @@ static color_t i_status_color(const cal_status_t status)
 static void i_draw_status(DCtx *ctx, const cal_status_t status, const real32_t x,
                           const real32_t y, const real32_t radius)
 {
-    draw_fill_color(ctx, gui_view_color());
+    draw_fill_color(ctx, i_page_color());
     draw_circle(ctx, ekFILL, x, y, radius + 2);
     draw_fill_color(ctx, i_status_color(status));
     draw_circle(ctx, ekFILL, x, y, radius);
     if (status == ekCAL_OFFLINE)
     {
-        draw_fill_color(ctx, gui_view_color());
+        draw_fill_color(ctx, i_page_color());
         draw_circle(ctx, ekFILL, x, y, radius * 0.55f);
     }
     else if (status == ekCAL_BUSY)
@@ -1001,7 +1257,7 @@ static void i_OnListDraw(App *app, Event *e)
     const real32_t text_x = photo_x + photo_size + 10;
     uint32_t row = p->y > 0 ? (uint32_t)(p->y / height) : 0;
 
-    draw_fill_color(p->ctx, gui_view_color());
+    draw_fill_color(p->ctx, i_page_color());
     draw_rect(p->ctx, ekFILL, p->x, p->y, p->width, p->height);
     draw_text_align(p->ctx, ekLEFT, ekCENTER);
     draw_text_trim(p->ctx, ekELLIPEND);
@@ -1051,7 +1307,7 @@ static void i_OnListDraw(App *app, Event *e)
         if (status_text[0] != '\0')
         {
             draw_font(p->ctx, app->list_small);
-            draw_text_color(p->ctx, color_rgb(140, 140, 140));
+            draw_text_color(p->ctx, i_soft_color());
             draw_text(p->ctx, status_text, text_x, y + height * 0.73f);
         }
     }
@@ -1099,7 +1355,7 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     S2Df size;
 
     view_get_size(chat->header, &size);
-    draw_fill_color(p->ctx, gui_view_color());
+    draw_fill_color(p->ctx, i_page_color());
     draw_rect(p->ctx, ekFILL, 0, 0, size.width, size.height);
     if (buddy == NULL)
         return;
@@ -1134,7 +1390,7 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
               size.height * 0.32f);
     draw_font(p->ctx, app->list_small);
-    draw_text_color(p->ctx, color_rgb(140, 140, 140));
+    draw_text_color(p->ctx, i_soft_color());
     draw_text(p->ctx, line, text_x, size.height * 0.72f);
 }
 
@@ -1151,13 +1407,834 @@ static void i_write_message(TextView *view, const CalMessage *message)
     textview_writef(view, message->own == TRUE ? "Me" : message->sender);
     textview_fsize(view, (font_regular_size() - 1) * i_scale);
     textview_fstyle(view, ekFNORMAL);
-    textview_color(view, color_rgb(140, 140, 140));
+    textview_color(view, i_soft_color());
     textview_printf(view, "   %s\n", message->time);
     textview_bfspace(view, 0);
     textview_fsize(view, i_large_size());
     textview_color(view, gui_label_color());
     textview_writef(view, message->text);
     textview_writef(view, "\n");
+}
+
+static bool_t i_is_space(const char_t c)
+{
+    return (unsigned char)c <= ' ' ? TRUE : FALSE;
+}
+
+static bool_t i_inside_letter(const char_t c)
+{
+    return ((unsigned char)c & 0xC0) == 0x80 ? TRUE : FALSE;
+}
+
+static uint32_t i_mark_spans(const CalMessage *message, Span *spans)
+{
+    const uint32_t size = (uint32_t)strlen(message->text);
+    const char_t *p = message->marks;
+    uint32_t n = 0;
+
+    while (p != NULL && *p != '\0' && n < CAL_MAX_SPANS)
+    {
+        const uint32_t line = (uint32_t)strcspn(p, "\n");
+        unsigned int start = 0;
+        unsigned int length = 0;
+        int used = 0;
+        char kind = ' ';
+
+        if (sscanf(p, "%c %u %u%n", &kind, &start, &length, &used) == 3 && used > 0
+            && length > 0 && start < size && length <= size - start
+            && i_inside_letter(message->text[start]) == FALSE
+            && i_inside_letter(message->text[start + length]) == FALSE)
+        {
+            Span *span = &spans[n];
+
+            memset(span, 0, sizeof(*span));
+            span->start = start;
+            span->end = start + length;
+            if (kind == 'b')
+                span->style = 1;
+            else if (kind == 'i')
+                span->style = 2;
+            else if (kind == 'a' && line > (uint32_t)used + 1)
+            {
+                span->url = p + used + 1;
+                span->url_length = line - (uint32_t)used - 1;
+            }
+            if (span->style != 0 || span->url != NULL)
+                n += 1;
+        }
+        p += line;
+        if (*p == '\n')
+            p += 1;
+    }
+    return n;
+}
+
+static bool_t i_link_start(const char_t *text)
+{
+    static const char_t *starts[] = {"https://", "http://", "www."};
+    uint32_t i;
+
+    for (i = 0; i < 3; i += 1)
+    {
+        uint32_t n = 0;
+
+        while (starts[i][n] != '\0' && tolower((unsigned char)text[n]) == starts[i][n])
+            n += 1;
+        if (starts[i][n] == '\0' && i_is_space(text[n]) == FALSE)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static uint32_t i_spans(const CalMessage *message, Span *spans)
+{
+    const char_t *text = message->text;
+    uint32_t n = i_mark_spans(message, spans);
+    uint32_t i = 0;
+
+    while (text[i] != '\0' && n < CAL_MAX_SPANS)
+    {
+        uint32_t end = i;
+        uint32_t j;
+        bool_t known = FALSE;
+
+        if ((i > 0 && i_is_space(text[i - 1]) == FALSE && strchr("(<\"'[", text[i - 1]) == NULL)
+            || i_link_start(text + i) == FALSE)
+        {
+            i += 1;
+            continue;
+        }
+        while (i_is_space(text[end]) == FALSE && strchr("<>\"", text[end]) == NULL)
+            end += 1;
+        while (end > i + 1 && strchr(".,;:!?'])", text[end - 1]) != NULL)
+        {
+            if (text[end - 1] == ')' && memchr(text + i, '(', end - i) != NULL)
+                break;
+            end -= 1;
+        }
+        for (j = 0; j < n; j += 1)
+        {
+            if (spans[j].url != NULL && spans[j].start < end && spans[j].end > i)
+                known = TRUE;
+        }
+        if (known == FALSE)
+        {
+            memset(&spans[n], 0, sizeof(spans[n]));
+            spans[n].start = i;
+            spans[n].end = end;
+            spans[n].url = text + i;
+            spans[n].url_length = end - i;
+            n += 1;
+        }
+        i = end;
+    }
+    return n;
+}
+
+static real32_t i_measure(const Font *font, const char_t *text, const uint32_t length)
+{
+    char_t word[CAL_MAX_WORD + 1];
+    real32_t width = 0;
+    real32_t height = 0;
+
+    memcpy(word, text, length);
+    word[length] = '\0';
+    font_extents(font, word, -1, &width, &height);
+    return width;
+}
+
+static uint32_t i_fit(const Font *font, const char_t *text, const uint32_t size,
+                      const real32_t limit, real32_t *width)
+{
+    uint32_t length = size;
+
+    *width = i_measure(font, text, length);
+    while (*width > limit)
+    {
+        uint32_t shorter = (uint32_t)((real32_t)length * limit / *width);
+
+        if (shorter >= length)
+            shorter = length - 1;
+        while (shorter > 0 && i_inside_letter(text[shorter]) == TRUE)
+            shorter -= 1;
+        if (shorter == 0)
+        {
+            shorter = 1;
+            while (shorter < length && i_inside_letter(text[shorter]) == TRUE)
+                shorter += 1;
+            *width = i_measure(font, text, shorter);
+            return shorter;
+        }
+        length = shorter;
+        *width = i_measure(font, text, length);
+    }
+    return length;
+}
+
+static bool_t i_add_run(Chat *chat, const Run *run)
+{
+    if (chat->run_count >= chat->run_size)
+    {
+        uint32_t size = chat->run_size == 0 ? 256 : chat->run_size * 2;
+        Run *runs = (Run *)realloc(chat->runs, size * sizeof(Run));
+
+        if (runs == NULL)
+            return FALSE;
+        chat->runs = runs;
+        chat->run_size = size;
+    }
+    chat->runs[chat->run_count] = *run;
+    chat->run_count += 1;
+    return TRUE;
+}
+
+static void i_layout_words(Chat *chat, const char_t *text, const Span *spans, const uint32_t nspans,
+                           const uint32_t start, const real32_t limit, real32_t *width,
+                           real32_t *height)
+{
+    Font *const *fonts = chat->app->rich_fonts;
+    const real32_t space = i_measure(fonts[0], "a a", 3) - i_measure(fonts[0], "aa", 2);
+    real32_t x = 0;
+    real32_t y = 0;
+    uint32_t pos = start;
+
+    *width = 0;
+    while (text[pos] != '\0')
+    {
+        uint32_t next = UINT32_MAX;
+        uint32_t length = 0;
+        uint32_t i;
+        Run run;
+
+        if (text[pos] == '\n')
+        {
+            x = 0;
+            y += chat->line_height;
+        }
+        else if (text[pos] == ' ' || text[pos] == '\t')
+        {
+            x += space;
+        }
+        if (i_is_space(text[pos]) == TRUE)
+        {
+            pos += 1;
+            continue;
+        }
+
+        memset(&run, 0, sizeof(run));
+        for (i = 0; i < nspans; i += 1)
+        {
+            if (spans[i].start > pos)
+            {
+                if (spans[i].start < next)
+                    next = spans[i].start;
+            }
+            else if (spans[i].end > pos)
+            {
+                run.style |= spans[i].style;
+                if (spans[i].url != NULL)
+                    run.link = TRUE;
+                if (spans[i].end < next)
+                    next = spans[i].end;
+            }
+        }
+        while (i_is_space(text[pos + length]) == FALSE && pos + length < next && length < CAL_MAX_WORD)
+            length += 1;
+        while (length > 1 && i_inside_letter(text[pos + length]) == TRUE)
+            length -= 1;
+
+        run.width = i_measure(fonts[run.style], text + pos, length);
+        if (x > 0 && x + run.width > limit)
+        {
+            x = 0;
+            y += chat->line_height;
+        }
+        if (run.width > limit)
+            length = i_fit(fonts[run.style], text + pos, length, limit, &run.width);
+        run.x = x;
+        run.y = y;
+        run.start = pos;
+        run.length = length;
+        if (i_add_run(chat, &run) == FALSE)
+            break;
+        x += run.width;
+        if (x > *width)
+            *width = x;
+        pos += length;
+    }
+    *height = y + chat->line_height;
+}
+
+static real32_t i_text_limit(const real32_t width)
+{
+    real32_t limit = (width - CAL_SCROLLBAR - 2 * CAL_BUBBLE_MARGIN) * 0.78f
+                     - 2 * CAL_BUBBLE_PADDING * i_scale;
+
+    return limit > 60 ? limit : 60;
+}
+
+static bool_t i_is_file(const CalMessage *message)
+{
+    return (message->file != NULL && message->file[0] != '\0')
+                   || (message->remote != NULL && message->remote[0] != '\0')
+               ? TRUE : FALSE;
+}
+
+static bool_t i_file_ready(const CalMessage *message)
+{
+    return message->file != NULL && message->file[0] != '\0' && hfile_exists(message->file, NULL) == TRUE
+               ? TRUE : FALSE;
+}
+
+static void i_size_text(const uint64_t bytes, char_t *out, const uint32_t size)
+{
+    if (bytes >= 1048576)
+        bstd_sprintf(out, size, "%.1f MB", (double)bytes / 1048576.0);
+    else
+        bstd_sprintf(out, size, "%u KB", (unsigned)((bytes + 1023) / 1024));
+}
+
+static void i_file_note(const CalMessage *message, char_t *out, const uint32_t size)
+{
+    char_t bytes[32];
+
+    if (message->progress == PHIRAP_PROGRESS_FAILED)
+        bstd_sprintf(out, size, "%s", message->own == TRUE ? "Not sent" : "Failed. Click to try again");
+    else if (message->progress > 0)
+        bstd_sprintf(out, size, "%s %u %%", message->own == TRUE ? "Sending" : "Downloading",
+                     (unsigned)message->progress);
+    else if (i_file_ready(message) == TRUE)
+        bstd_sprintf(out, size, "%s", "Click to open");
+    else if (message->own == TRUE)
+        bstd_sprintf(out, size, "%s", "File moved or deleted");
+    else
+    {
+        i_size_text(message->size, bytes, sizeof(bytes));
+        bstd_sprintf(out, size, "Click to download (%s)", bytes);
+    }
+}
+
+static uint32_t i_caption_start(const char_t *text)
+{
+    const uint32_t length = (uint32_t)strlen(PHIRAP_PHOTO_LABEL);
+
+    if (strncmp(text, PHIRAP_PHOTO_LABEL, length) != 0)
+        return 0;
+    return text[length] == ':' && text[length + 1] == ' ' ? length + 2 : length;
+}
+
+static void i_image_size(const CalMessage *message, const real32_t limit, Bubble *bubble)
+{
+    const real32_t largest = CAL_PICTURE_SIZE * i_scale;
+    const real32_t max_width = limit < largest ? limit : largest;
+    real32_t scale;
+    real32_t scale_y;
+
+    bubble->image = FALSE;
+    bubble->image_width = 0;
+    bubble->image_height = 0;
+    if (message->image == NULL || message->image[0] == '\0' || message->image_width == 0
+        || message->image_height == 0 || hfile_exists(message->image, NULL) == FALSE)
+        return;
+    scale = max_width / (real32_t)message->image_width;
+    scale_y = largest / (real32_t)message->image_height;
+    if (scale_y < scale)
+        scale = scale_y;
+    if (scale > 1)
+        scale = 1;
+    bubble->image = TRUE;
+    bubble->image_width = (real32_t)message->image_width * scale;
+    bubble->image_height = (real32_t)message->image_height * scale;
+}
+
+static void i_layout_rich(Chat *chat, const real32_t width)
+{
+    App *app = chat->app;
+    const uint32_t count = cal_backend_message_count(app->backend, chat->index);
+    const real32_t padding = CAL_BUBBLE_PADDING * i_scale;
+    const real32_t limit = i_text_limit(width);
+    real32_t y = CAL_BUBBLE_MARGIN;
+    real32_t time_width = 0;
+    real32_t time_height = 0;
+    real32_t unused = 0;
+    real32_t note_width = 0;
+    real32_t note_height = 0;
+    Bubble *bubbles;
+    uint32_t i;
+    S2Df size;
+
+    chat->resize = FALSE;
+    chat->bubble_count = 0;
+    chat->run_count = 0;
+    if (width < 2)
+        return;
+    bubbles = (Bubble *)realloc(chat->bubbles, (count + 1) * sizeof(Bubble));
+    if (bubbles == NULL)
+        return;
+    chat->bubbles = bubbles;
+    chat->rich_width = width;
+    font_extents(app->rich_fonts[0], "Ag", -1, &unused, &chat->line_height);
+    font_extents(app->list_small, "00:00", -1, &time_width, &time_height);
+    font_extents(app->rich_fonts[0], "Click to download (0000.0 MB)", -1, &note_width, &note_height);
+
+    for (i = 0; i < count; i += 1)
+    {
+        const CalMessage *message = cal_backend_message(app->backend, chat->index, i);
+        Bubble *bubble = &bubbles[i];
+        Span spans[CAL_MAX_SPANS];
+        uint32_t nspans = i_spans(message, spans);
+        real32_t text_width = 0;
+        real32_t text_height = 0;
+
+        bubble->first = chat->run_count;
+        i_image_size(message, limit, bubble);
+        bubble->text_top = padding * 0.75f;
+        if (bubble->image == TRUE)
+        {
+            uint32_t start = i_caption_start(message->text);
+
+            bubble->text_top += bubble->image_height + padding * 0.5f;
+            if (message->text[start] != '\0')
+                i_layout_words(chat, message->text, spans, nspans, start, limit, &text_width,
+                               &text_height);
+            text_height += bubble->image_height + padding * 0.5f;
+            if (bubble->image_width > text_width)
+                text_width = bubble->image_width;
+        }
+        else
+        {
+            if (nspans == 0)
+                font_extents(app->rich_fonts[0], message->text, limit, &text_width, &text_height);
+            if (nspans > 0 || text_width > limit + 1)
+                i_layout_words(chat, message->text, spans, nspans, 0, limit, &text_width,
+                               &text_height);
+        }
+        bubble->count = chat->run_count - bubble->first;
+        bubble->file = i_is_file(message);
+        if (bubble->file == TRUE)
+        {
+            text_height += note_height + padding * 0.5f;
+            if (note_width > text_width)
+                text_width = note_width;
+        }
+        bubble->width = (text_width > time_width ? text_width : time_width) + 2 * padding;
+        bubble->height = text_height + time_height + padding * 1.5f;
+        bubble->x = message->own == TRUE
+                        ? width - CAL_SCROLLBAR - CAL_BUBBLE_MARGIN - bubble->width
+                        : (real32_t)CAL_BUBBLE_MARGIN;
+        bubble->y = y;
+        y += bubble->height + 8 * i_scale;
+    }
+    chat->bubble_count = count;
+    chat->rich_height = y + 2;
+    view_content_size(chat->rich, s2df(1, chat->rich_height), s2df(10, chat->line_height));
+    view_get_size(chat->rich, &size);
+    view_scroll_y(chat->rich, chat->rich_height > size.height ? chat->rich_height - size.height : 0);
+    view_update(chat->rich);
+}
+
+static void i_draw_bubble(Chat *chat, DCtx *ctx, const Bubble *bubble, const CalMessage *message)
+{
+    const App *app = chat->app;
+    const real32_t padding = CAL_BUBBLE_PADDING * i_scale;
+    const real32_t text_x = bubble->x + padding;
+    const real32_t text_y = bubble->y + bubble->text_top;
+    const bool_t own = message->own;
+    const color_t color = own == TRUE ? color_rgb(255, 255, 255)
+                                      : gui_alt_color(color_rgb(20, 20, 22), color_rgb(238, 238, 240));
+    const color_t link = own == TRUE ? color_rgb(255, 255, 255)
+                                     : gui_alt_color(color_rgb(10, 90, 200), color_rgb(130, 190, 255));
+    const color_t time = own == TRUE ? color_rgb(222, 234, 255)
+                                     : gui_alt_color(color_rgb(95, 95, 100), color_rgb(180, 180, 186));
+    const uint32_t size = (uint32_t)strlen(message->text);
+    uint32_t i;
+
+    draw_fill_color(ctx, own == TRUE ? gui_alt_color(color_rgb(10, 100, 220), color_rgb(30, 96, 200))
+                                     : gui_alt_color(color_rgb(233, 233, 236), color_rgb(58, 58, 63)));
+    draw_rndrect(ctx, ekFILL, bubble->x, bubble->y, bubble->width, bubble->height, 14 * i_scale);
+
+    if (bubble->image == TRUE)
+    {
+        const Image *image = i_picture(chat->app, message, bubble->image_width, bubble->image_height);
+
+        if (image != NULL)
+        {
+            draw_image(ctx, image, text_x, bubble->y + padding * 0.75f);
+        }
+        else
+        {
+            draw_text_width(ctx, -1);
+            draw_font(ctx, app->list_small);
+            draw_text_color(ctx, time);
+            draw_text_align(ctx, ekLEFT, ekTOP);
+            draw_text(ctx, "Photo cannot be shown", text_x, bubble->y + padding * 0.75f);
+        }
+    }
+
+    draw_text_align(ctx, ekLEFT, ekTOP);
+    draw_text_halign(ctx, ekLEFT);
+    draw_text_trim(ctx, ekELLIPNONE);
+    draw_text_color(ctx, color);
+    if (bubble->count == 0 && bubble->image == FALSE)
+    {
+        draw_font(ctx, app->rich_fonts[0]);
+        draw_text_width(ctx, i_text_limit(chat->rich_width));
+        draw_text(ctx, message->text, text_x, text_y);
+    }
+    draw_text_width(ctx, -1);
+    for (i = bubble->first; i < bubble->first + bubble->count; i += 1)
+    {
+        const Run *run = &chat->runs[i];
+        char_t word[CAL_MAX_WORD + 1];
+
+        if (run->start > size || run->length > size - run->start)
+            break;
+        memcpy(word, message->text + run->start, run->length);
+        word[run->length] = '\0';
+        draw_font(ctx, app->rich_fonts[run->style]);
+        draw_text_color(ctx, run->link == TRUE ? link : color);
+        draw_text(ctx, word, text_x + run->x, text_y + run->y);
+        if (run->link == TRUE)
+        {
+            draw_fill_color(ctx, link);
+            draw_rect(ctx, ekFILL, text_x + run->x, text_y + run->y + chat->line_height - 1,
+                      run->width, 1);
+        }
+    }
+
+    if (bubble->file == TRUE)
+    {
+        char_t note[96];
+
+        i_file_note(message, note, sizeof(note));
+        draw_font(ctx, app->rich_fonts[1]);
+        draw_text_color(ctx, link);
+        draw_text_align(ctx, ekLEFT, ekBOTTOM);
+        draw_text(ctx, note, text_x,
+                  bubble->y + bubble->height - padding * 0.75f - font_height(app->list_small));
+    }
+
+    draw_font(ctx, app->list_small);
+    draw_text_color(ctx, time);
+    draw_text_align(ctx, ekRIGHT, ekBOTTOM);
+    draw_text(ctx, message->time, bubble->x + bubble->width - padding,
+              bubble->y + bubble->height - padding * 0.4f);
+}
+
+static void i_OnRichDraw(Chat *chat, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    const uint32_t index = i_chat_index(chat->app, chat);
+    uint32_t i;
+
+    draw_fill_color(p->ctx, i_page_color());
+    draw_rect(p->ctx, ekFILL, p->x, p->y, p->width, p->height);
+    if (index >= PHIRAP_MAX_BUDDIES)
+        return;
+    if (p->width > chat->rich_width + 1 || p->width < chat->rich_width - 1)
+        chat->resize = TRUE;
+    chat->shown_width = p->width;
+    for (i = 0; i < chat->bubble_count; i += 1)
+    {
+        const Bubble *bubble = &chat->bubbles[i];
+        const CalMessage *message;
+
+        if (bubble->y + bubble->height < p->y)
+            continue;
+        if (bubble->y > p->y + p->height)
+            break;
+        message = cal_backend_message(chat->app->backend, index, i);
+        if (message != NULL)
+            i_draw_bubble(chat, p->ctx, bubble, message);
+    }
+}
+
+static void i_OnRichSize(Chat *chat, Event *e)
+{
+    const EvSize *p = event_params(e, EvSize);
+
+    chat->shown_width = p->width;
+    if (chat->app->rich == TRUE && i_chat_index(chat->app, chat) < PHIRAP_MAX_BUDDIES)
+        i_layout_rich(chat, p->width);
+}
+
+static uint32_t i_bubble_at(const Chat *chat, const real32_t x, const real32_t y)
+{
+    uint32_t i;
+
+    for (i = 0; i < chat->bubble_count; i += 1)
+    {
+        const Bubble *bubble = &chat->bubbles[i];
+
+        if (x >= bubble->x && x < bubble->x + bubble->width && y >= bubble->y
+            && y < bubble->y + bubble->height)
+            return i;
+    }
+    return CAL_NO_ROW;
+}
+
+static void i_link_at(const Chat *chat, const uint32_t index, const real32_t x, const real32_t y,
+                      char_t *link)
+{
+    const CalMessage *message;
+    const Bubble *bubble;
+    Span spans[CAL_MAX_SPANS];
+    uint32_t nspans;
+    uint32_t i;
+    uint32_t j;
+    real32_t text_x;
+    real32_t text_y;
+
+    link[0] = '\0';
+    if (index >= chat->bubble_count || chat->bubbles[index].count == 0)
+        return;
+    message = cal_backend_message(chat->app->backend, chat->index, index);
+    if (message == NULL)
+        return;
+    bubble = &chat->bubbles[index];
+    text_x = x - bubble->x - CAL_BUBBLE_PADDING * i_scale;
+    text_y = y - bubble->y - bubble->text_top;
+    for (i = bubble->first; i < bubble->first + bubble->count; i += 1)
+    {
+        const Run *run = &chat->runs[i];
+
+        if (run->link == FALSE || text_x < run->x || text_x >= run->x + run->width
+            || text_y < run->y || text_y >= run->y + chat->line_height)
+            continue;
+        nspans = i_spans(message, spans);
+        for (j = 0; j < nspans; j += 1)
+        {
+            if (spans[j].url != NULL && spans[j].start <= run->start && spans[j].end > run->start)
+            {
+                cal_link_clean(spans[j].url, spans[j].url_length, link, CAL_LINK_SIZE);
+                return;
+            }
+        }
+    }
+}
+
+static void i_rich_hover(Chat *chat, const char_t *link)
+{
+    if (strcmp(chat->hover_link, link) == 0)
+        return;
+    bstd_sprintf(chat->hover_link, sizeof(chat->hover_link), "%s", link);
+    view_tooltip(chat->rich, link[0] != '\0' ? chat->hover_link : NULL);
+    window_cursor(chat->window, link[0] != '\0' ? ekGUI_CURSOR_HAND : ekGUI_CURSOR_ARROW, NULL, 0, 0);
+}
+
+static void i_OnRichMove(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    char_t link[CAL_LINK_SIZE];
+
+    i_link_at(chat, i_bubble_at(chat, p->x, p->y), p->x, p->y, link);
+    i_rich_hover(chat, link);
+}
+
+static void i_OnRichExit(Chat *chat, Event *e)
+{
+    i_rich_hover(chat, "");
+    unref(e);
+}
+
+static void i_open_link(Chat *chat, const char_t *link)
+{
+    i_set_status(chat->app, cal_link_open(link) == TRUE ? "Link opened in the browser."
+                                                        : "The link could not be opened.");
+}
+
+static void i_OnCopyIdle(App *app, Event *e)
+{
+    if (app->copy_chat != NULL && app->rich == TRUE)
+        textview_copy(app->copy_chat->text);
+    app->copy_chat = NULL;
+    unref(e);
+}
+
+static void i_copy_text(Chat *chat, const char_t *text)
+{
+    textview_clear(chat->text);
+    textview_writef(chat->text, text);
+    textview_select(chat->text, 0, -1);
+    chat->app->copy_chat = chat;
+    gui_OnIdle(listener(chat->app, i_OnCopyIdle, App));
+    i_set_status(chat->app, "Copied.");
+}
+
+static void i_OnCopyMessage(Chat *chat, Event *e)
+{
+    const CalMessage *message = cal_backend_message(chat->app->backend, chat->index,
+                                                    chat->menu_message);
+
+    if (message != NULL && chat->app->rich == TRUE)
+        i_copy_text(chat, message->text);
+    unref(e);
+}
+
+static void i_OnCopyLink(Chat *chat, Event *e)
+{
+    if (chat->menu_link[0] != '\0' && chat->app->rich == TRUE)
+        i_copy_text(chat, chat->menu_link);
+    unref(e);
+}
+
+static void i_OnOpenLink(Chat *chat, Event *e)
+{
+    if (chat->menu_link[0] != '\0')
+        i_open_link(chat, chat->menu_link);
+    unref(e);
+}
+
+static void i_show_picture(Chat *chat, const CalMessage *message)
+{
+    S2Df screen = gui_resolution();
+    uint32_t width;
+    uint32_t height;
+    Image *image = i_load_picture(message->image, message->own,
+                                  screen.width > 0 ? screen.width * 0.85f : 1000,
+                                  screen.height > 0 ? screen.height * 0.8f : 700, &width, &height);
+    Window *window;
+    Layout *layout;
+    Panel *panel;
+    ImageView *view;
+
+    if (image == NULL)
+    {
+        i_set_status(chat->app, "This photo cannot be shown.");
+        return;
+    }
+    window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    layout = layout_create(1, 1);
+    panel = panel_create();
+    view = imageview_create();
+    window_title(window, "Photo");
+    imageview_size(view, s2df((real32_t)image_width(image), (real32_t)image_height(image)));
+    imageview_scale(view, ekGUI_SCALE_NONE);
+    imageview_image(view, image);
+    layout_imageview(layout, view, 0, 0);
+    panel_layout(panel, layout);
+    window_panel(window, panel);
+    window_modal(window, chat->window);
+    window_destroy(&window);
+    image_destroy(&image);
+}
+
+static bool_t i_ends_with(const char_t *path, const char_t **endings, const uint32_t count)
+{
+    const char_t *dot = strrchr(path, '.');
+    uint32_t i;
+
+    for (i = 0; dot != NULL && i < count; i += 1)
+    {
+        uint32_t n = 0;
+
+        while (dot[n + 1] != '\0' && tolower((unsigned char)dot[n + 1]) == endings[i][n])
+            n += 1;
+        if (dot[n + 1] == '\0' && endings[i][n] == '\0')
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void i_open_file(Chat *chat, const char_t *path)
+{
+    static const char_t *safe[] = {"mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "mp3", "ogg",
+                                   "oga", "opus", "m4a", "wav", "flac", "aac", "jpg", "jpeg", "png",
+                                   "gif", "webp", "pdf", "txt", "csv", "odt", "ods", "odp", "docx",
+                                   "xlsx", "pptx"};
+    char_t *folder;
+    char_t *last;
+
+    if (i_ends_with(path, safe, sizeof(safe) / sizeof(safe[0])) == TRUE)
+    {
+        i_set_status(chat->app, cal_link_open_file(path) == TRUE ? "File opened."
+                                                                 : "The file could not be opened.");
+        return;
+    }
+    folder = cal_text_copy(path);
+    if (folder == NULL)
+        return;
+    last = strrchr(folder, '/');
+    if (last == NULL)
+        last = strrchr(folder, '\\');
+    if (last != NULL && last != folder)
+    {
+        *last = '\0';
+        i_set_status(chat->app, cal_link_open_file(folder) == TRUE
+                                    ? "The folder with the file was opened."
+                                    : "The folder could not be opened.");
+    }
+    cal_text_free(&folder);
+}
+
+static void i_use_file(Chat *chat, const uint32_t index)
+{
+    const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, index);
+
+    if (message == NULL)
+        return;
+    if (i_file_ready(message) == TRUE)
+        i_open_file(chat, message->file);
+    else if (message->own == TRUE)
+        i_set_status(chat->app, "This file was moved or deleted.");
+    else if (cal_backend_fetch_file(chat->app->backend, chat->index, index) == TRUE)
+        i_set_status(chat->app, "Downloading the file...");
+    else
+        i_set_status(chat->app, "The file cannot be downloaded. Is this account connected?");
+    view_update(chat->rich);
+}
+
+static void i_OnRichClick(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    const uint32_t index = i_bubble_at(chat, p->x, p->y);
+    char_t link[CAL_LINK_SIZE];
+
+    i_link_at(chat, index, p->x, p->y, link);
+    if (p->button == ekGUI_MOUSE_LEFT && link[0] != '\0')
+    {
+        i_open_link(chat, link);
+    }
+    else if (p->button == ekGUI_MOUSE_LEFT && index != CAL_NO_ROW
+             && chat->bubbles[index].image == TRUE
+             && p->y < chat->bubbles[index].y + chat->bubbles[index].text_top)
+    {
+        const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, index);
+
+        if (message != NULL)
+            i_show_picture(chat, message);
+    }
+    else if (p->button == ekGUI_MOUSE_LEFT && index != CAL_NO_ROW
+             && chat->bubbles[index].file == TRUE)
+    {
+        i_use_file(chat, index);
+    }
+    else if (p->button == ekGUI_MOUSE_RIGHT && index != CAL_NO_ROW)
+    {
+        MenuItem *item = menuitem_create();
+        R2Df frame = window_control_frame(chat->window, guicontrol(chat->rich));
+
+        if (chat->menu != NULL)
+            menu_destroy(&chat->menu);
+        chat->menu = menu_create();
+        chat->menu_message = index;
+        bstd_sprintf(chat->menu_link, sizeof(chat->menu_link), "%s", link);
+        menuitem_text(item, "Copy Message");
+        menuitem_OnClick(item, listener(chat, i_OnCopyMessage, Chat));
+        menu_add_item(chat->menu, item);
+        if (link[0] != '\0')
+        {
+            item = menuitem_create();
+            menuitem_text(item, "Open Link");
+            menuitem_OnClick(item, listener(chat, i_OnOpenLink, Chat));
+            menu_add_item(chat->menu, item);
+            item = menuitem_create();
+            menuitem_text(item, "Copy Link");
+            menuitem_OnClick(item, listener(chat, i_OnCopyLink, Chat));
+            menu_add_item(chat->menu, item);
+        }
+        menu_launch(chat->menu, chat->window, v2df(frame.pos.x + p->lx, frame.pos.y + p->ly));
+    }
 }
 
 static void i_refresh_chat(Chat *chat)
@@ -1173,6 +2250,23 @@ static void i_refresh_chat(Chat *chat)
     view_update(chat->header);
     count = cal_backend_message_count(chat->app->backend, index);
 
+    if (chat->app->rich == TRUE)
+    {
+        const CalBuddy *buddy = cal_backend_buddy(chat->app->backend, index);
+
+        if (count != chat->rendered || buddy->image_version != chat->image_version)
+            i_layout_rich(chat, chat->shown_width);
+        else
+            view_update(chat->rich);
+        chat->image_version = buddy->image_version;
+        chat->rendered = count;
+        return;
+    }
+    if (count < chat->rendered)
+    {
+        textview_clear(chat->text);
+        chat->rendered = 0;
+    }
     for (i = chat->rendered; i < count; i += 1)
     {
         const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, i);
@@ -1182,6 +2276,25 @@ static void i_refresh_chat(Chat *chat)
 
     chat->rendered = count;
     textview_scroll_caret(chat->text);
+}
+
+static void i_write_chats(App *app)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        Chat *chat = app->chats[i];
+
+        if (chat == NULL)
+            continue;
+        i_rich_hover(chat, "");
+        textview_clear(chat->text);
+        chat->rendered = 0;
+        panel_visible_layout(chat->body, app->rich == TRUE ? 1 : 0);
+        panel_update(chat->body);
+        i_refresh_chat(chat);
+    }
 }
 
 static void i_OnFocusInput(App *app, Event *e)
@@ -1349,7 +2462,7 @@ static void i_OnEmotionDraw(EmotionForm *form, Event *e)
     const real32_t cell = CAL_EMOTION_CELL * i_scale;
     uint32_t i = p->y > 0 ? (uint32_t)(p->y / cell) * CAL_EMOTION_COLUMNS : 0;
 
-    draw_fill_color(p->ctx, gui_view_color());
+    draw_fill_color(p->ctx, i_page_color());
     draw_rect(p->ctx, ekFILL, p->x, p->y, p->width, p->height);
     draw_font(p->ctx, form->font);
     draw_text_align(p->ctx, ekCENTER, ekCENTER);
@@ -1429,17 +2542,18 @@ static void i_OnEmotionGroup(EmotionForm *form, Event *e)
 static void i_add_emotion(Chat *chat, const char_t *emotion)
 {
     const char_t *current = edit_get_text(chat->input);
-    char_t text[2048];
+    char_t *text;
     size_t length = current != NULL ? strlen(current) : 0;
     bool_t space = length > 0 && (unsigned char)current[length - 1] > ' '
                            && (unsigned char)current[length - 1] < 0x80
                        ? TRUE : FALSE;
 
-    if (length + strlen(emotion) + 2 > sizeof(text))
+    text = cal_text_format("%s%s%s", current != NULL ? current : "", space == TRUE ? " " : "",
+                           emotion);
+    if (text == NULL)
         return;
-    bstd_sprintf(text, sizeof(text), "%s%s%s", current != NULL ? current : "",
-                 space == TRUE ? " " : "", emotion);
     edit_text(chat->input, text);
+    cal_text_free(&text);
 }
 
 static void i_OnChatEmotion(Chat *chat, Event *e)
@@ -1511,6 +2625,308 @@ static void i_OnChatEmotion(Chat *chat, Event *e)
     unref(e);
 }
 
+static void i_OnPhotoSend(PhotoForm *form, Event *e)
+{
+    const char_t *text = edit_get_text(form->caption);
+    uint32_t letters = 0;
+    uint32_t i;
+
+    for (i = 0; text != NULL && text[i] != '\0'; i += 1)
+    {
+        if (i_inside_letter(text[i]) == FALSE)
+            letters += 1;
+    }
+    if (letters > CAL_CAPTION_MAX)
+    {
+        label_text(form->result, "The text is too long. Please make it shorter.");
+    }
+    else
+    {
+        form->text = cal_text_copy(text != NULL ? text : "");
+        window_stop_modal(form->window, 1);
+    }
+    unref(e);
+}
+
+static void i_OnPhotoCancel(PhotoForm *form, Event *e)
+{
+    window_stop_modal(form->window, 0);
+    unref(e);
+}
+
+static char_t *i_ask_caption(Chat *chat, const Image *image, const char_t *info)
+{
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(1, 4);
+    Layout *buttons = layout_create(2, 1);
+    Panel *panel = panel_create();
+    Button *send = i_new_button();
+    Button *cancel = i_new_button();
+    PhotoForm form;
+
+    form.window = window;
+    form.caption = i_new_edit();
+    form.result = i_new_label();
+    form.text = NULL;
+
+    window_title(window, image != NULL ? "Send Photo" : "Send File");
+    if (image != NULL)
+    {
+        ImageView *view = imageview_create();
+
+        imageview_size(view, s2df(420 * i_scale, 340 * i_scale));
+        imageview_scale(view, ekGUI_SCALE_NONE);
+        imageview_image(view, image);
+        layout_imageview(layout, view, 0, 0);
+    }
+    else
+    {
+        Label *label = i_new_label();
+
+        label_multiline(label, TRUE);
+        label_width(label, 420 * i_scale);
+        label_text(label, info);
+        layout_label(layout, label, 0, 0);
+        layout_hsize(layout, 0, 420 * i_scale);
+    }
+    edit_phtext(form.caption, "Add a text (optional)");
+    label_text(form.result, "");
+    button_text(send, "Send");
+    button_OnClick(send, listener(&form, i_OnPhotoSend, PhotoForm));
+    button_text(cancel, "Cancel");
+    button_OnClick(cancel, listener(&form, i_OnPhotoCancel, PhotoForm));
+
+    layout_button(buttons, cancel, 0, 0);
+    layout_button(buttons, send, 1, 0);
+    layout_hmargin(buttons, 0, 8);
+    layout_edit(layout, form.caption, 0, 1);
+    layout_label(layout, form.result, 0, 2);
+    layout_layout(layout, buttons, 0, 3);
+    layout_halign(layout, 0, 2, ekJUSTIFY);
+    layout_halign(layout, 0, 3, ekRIGHT);
+    layout_vmargin(layout, 0, 10);
+    layout_vmargin(layout, 1, 6);
+    layout_vmargin(layout, 2, 6);
+    layout_margin(layout, 14);
+    panel_layout(panel, layout);
+    window_panel(window, panel);
+    window_defbutton(window, send);
+    window_focus(window, guicontrol(form.caption));
+    window_modal(window, chat->window);
+    window_destroy(&window);
+    return form.text;
+}
+
+static void i_OnNoticeClose(Window *window, Event *e)
+{
+    window_stop_modal(window, 1);
+    unref(e);
+}
+
+static void i_show_notice(Chat *chat, const char_t *text)
+{
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(1, 2);
+    Panel *panel = panel_create();
+    Label *label = i_new_label();
+    Button *close = i_new_button();
+
+    window_title(window, "Phirap");
+    label_multiline(label, TRUE);
+    label_width(label, 360 * i_scale);
+    label_text(label, text);
+    button_text(close, "OK");
+    button_OnClick(close, listener(window, i_OnNoticeClose, Window));
+    layout_label(layout, label, 0, 0);
+    layout_button(layout, close, 0, 1);
+    layout_halign(layout, 0, 1, ekRIGHT);
+    layout_vmargin(layout, 0, 14);
+    layout_margin(layout, 16);
+    panel_layout(panel, layout);
+    window_panel(window, panel);
+    window_defbutton(window, close);
+    window_modal(window, chat->window);
+    window_destroy(&window);
+    i_set_status(chat->app, text);
+}
+
+static char_t *i_usable_photo(const char_t *path)
+{
+    Buffer *buffer = NULL;
+    file_type_t type = ekOTHERFILE;
+    char_t converted[1200];
+    char_t *result = NULL;
+    Image *image = NULL;
+
+    if (hfile_exists(path, &type) == FALSE || type == ekDIRECTORY)
+        return NULL;
+    buffer = hfile_buffer(path, NULL);
+    if (buffer == NULL)
+        return NULL;
+    if (cal_webp_check(buffer_data(buffer), buffer_size(buffer)) == FALSE)
+    {
+        result = cal_text_copy(path);
+    }
+    else if (buffer_size(buffer) <= CAL_PICTURE_MAX_BYTES)
+    {
+        image = cal_webp_image(buffer_data(buffer), buffer_size(buffer), CAL_PICTURE_MAX_SIDE);
+        if (image != NULL && image_codec(image, ekJPG) == TRUE
+            && cal_backend_sent_photo_path(converted, sizeof(converted)) == TRUE
+            && image_to_file(image, converted, NULL) == TRUE)
+            result = cal_text_copy(converted);
+        if (image != NULL)
+            image_destroy(&image);
+    }
+    buffer_destroy(&buffer);
+    return result;
+}
+
+static void i_offer_photo(Chat *chat, const char_t *chosen)
+{
+    char_t *path = i_usable_photo(chosen);
+    char_t *caption = NULL;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Image *image = i_load_picture(path, TRUE, 420 * i_scale, 340 * i_scale, &width, &height);
+
+    if (image == NULL)
+    {
+        i_show_notice(chat, "This file cannot be sent as a photo. "
+                            "Choose a JPG, PNG or WebP picture of up to 10 MB.");
+    }
+    else if (width + height > 10000 || width > height * 20 || height > width * 20)
+    {
+        i_show_notice(chat, "Telegram does not accept a picture of this shape or size.");
+    }
+    else
+    {
+        caption = i_ask_caption(chat, image, "");
+        if (caption != NULL)
+        {
+            if (cal_backend_send_photo(chat->app->backend, i_chat_index(chat->app, chat), path,
+                                       width, height, caption) == TRUE)
+            {
+                cal_backend_store(chat->app->backend);
+                i_refresh_chat(chat);
+                i_set_status(chat->app, "Photo sent");
+            }
+            else
+            {
+                i_show_notice(chat, "The photo could not be sent. Is this account connected?");
+            }
+        }
+    }
+    if (image != NULL)
+        image_destroy(&image);
+    cal_text_free(&caption);
+    cal_text_free(&path);
+    i_focus_input(chat->app, chat);
+}
+
+static void i_offer_file(Chat *chat, const char_t *path)
+{
+    static const char_t *photos[] = {"jpg", "jpeg", "png", "webp"};
+    static const char_t *videos[] = {"mp4", "m4v", "mov"};
+    const char_t *name = strrchr(path, '/');
+    file_type_t type = ekOTHERFILE;
+    uint64_t size = 0;
+    char_t bytes[32];
+    char_t *info;
+    char_t *caption;
+    CalFile file;
+
+    if (bfile_lstat(path, &type, &size, NULL, NULL) == FALSE || type == ekDIRECTORY || size == 0)
+    {
+        i_show_notice(chat, "This cannot be sent. Choose a file that is not empty; "
+                            "folders have to be packed into a ZIP file first.");
+        return;
+    }
+    if (size <= CAL_PICTURE_MAX_BYTES && i_ends_with(path, photos, 4) == TRUE)
+    {
+        i_offer_photo(chat, path);
+        return;
+    }
+    if (size > CAL_FILE_MAX_BYTES)
+    {
+        i_show_notice(chat, "This file is too large. Telegram accepts up to 2 GB.");
+        return;
+    }
+
+    memset(&file, 0, sizeof(file));
+    file.path = path;
+    file.size = size;
+    if (i_ends_with(path, videos, 3) == TRUE)
+        file.video = cal_mp4_info(path, &file.seconds, &file.width, &file.height);
+    if (name == NULL)
+        name = strrchr(path, '\\');
+    i_size_text(size, bytes, sizeof(bytes));
+    info = cal_text_format("%s %s\n%s", file.video == TRUE ? "🎬" : "📄",
+                           name != NULL ? name + 1 : path, bytes);
+    caption = i_ask_caption(chat, NULL, info != NULL ? info : path);
+    cal_text_free(&info);
+    if (caption != NULL)
+    {
+        file.caption = caption;
+        if (cal_backend_send_file(chat->app->backend, i_chat_index(chat->app, chat), &file) == TRUE)
+        {
+            cal_backend_store(chat->app->backend);
+            i_refresh_chat(chat);
+            i_set_status(chat->app, "Sending the file...");
+        }
+        else
+        {
+            i_show_notice(chat, "The file could not be sent. Is this account connected?");
+        }
+        cal_text_free(&caption);
+    }
+    i_focus_input(chat->app, chat);
+}
+
+static void i_OnChatPhoto(Chat *chat, Event *e)
+{
+    const char_t *chosen = comwin_open_file(chat->window, "Choose a file", NULL, 0, NULL, NULL);
+    char_t *path = cal_text_copy(chosen);
+
+    if (path != NULL && path[0] != '\0')
+        i_offer_file(chat, path);
+    cal_text_free(&path);
+    unref(e);
+}
+
+static void i_OnDropIdle(App *app, Event *e)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        Chat *chat = app->chats[i];
+
+        if (chat != NULL && chat->dropped != NULL)
+        {
+            char_t *path = chat->dropped;
+
+            chat->dropped = NULL;
+            if (path[0] != '\0')
+                i_offer_file(chat, path);
+            else
+                i_show_notice(chat, "Only files from this computer can be dropped here. "
+                                    "Save it first, then drop the file.");
+            cal_text_free(&path);
+            break;
+        }
+    }
+    unref(e);
+}
+
+static void i_OnDrop(void *data, const char *path)
+{
+    Chat *chat = (Chat *)data;
+
+    cal_text_free(&chat->dropped);
+    chat->dropped = cal_text_copy(path);
+    gui_OnIdle(listener(chat->app, i_OnDropIdle, App));
+}
+
 static void i_OnChatSend(Chat *chat, Event *e)
 {
     const char_t *text = edit_get_text(chat->input);
@@ -1578,11 +2994,16 @@ static void i_open_chat(App *app, const uint32_t index)
     Chat *chat;
     Panel *panel;
     Layout *layout;
+    Layout *plain;
+    Layout *rich;
     Layout *toolbar;
     Layout *bottom;
     Button *emotion;
     Button *send;
     char_t title[320];
+    const bool_t photos = cal_backend_can_send_photo(app->backend, index);
+    uint32_t width = 0;
+    uint32_t height = 0;
     const CalAccount *account;
     uint32_t slot = CAL_MAX_CHATS;
     uint32_t i;
@@ -1626,9 +3047,11 @@ static void i_open_chat(App *app, const uint32_t index)
     bstd_sprintf(chat->handle, sizeof(chat->handle), "%s", buddy->handle);
     chat->window = window_create(ekWINDOW_STDRES);
     chat->header = view_create();
-    view_size(chat->header, s2df(760 * i_scale, (real32_t)i_row_height() + 8));
+    view_size(chat->header, s2df(CAL_CHAT_WIDTH * i_scale, (real32_t)i_row_height() + 8));
     view_OnDraw(chat->header, listener(chat, i_OnChatHeader, Chat));
     chat->text = i_new_textview();
+    chat->rich = view_custom(TRUE, TRUE);
+    chat->body = panel_create();
     chat->input = i_new_multiline();
     emotion = i_new_button();
     send = i_new_button();
@@ -1641,7 +3064,14 @@ static void i_open_chat(App *app, const uint32_t index)
     window_origin(chat->window, i_chat_origin(app));
     window_OnClose(chat->window, listener(chat, i_OnChatClose, Chat));
 
-    textview_size(chat->text, s2df(760 * i_scale, 280 * i_scale));
+    textview_size(chat->text, s2df(CAL_CHAT_WIDTH * i_scale, 280 * i_scale));
+    view_size(chat->rich, s2df(CAL_CHAT_WIDTH * i_scale, 280 * i_scale));
+    view_scroll_visible(chat->rich, FALSE, TRUE);
+    view_OnDraw(chat->rich, listener(chat, i_OnRichDraw, Chat));
+    view_OnSize(chat->rich, listener(chat, i_OnRichSize, Chat));
+    view_OnMove(chat->rich, listener(chat, i_OnRichMove, Chat));
+    view_OnExit(chat->rich, listener(chat, i_OnRichExit, Chat));
+    view_OnClick(chat->rich, listener(chat, i_OnRichClick, Chat));
     font = i_large_font();
     textview_fsize(chat->text, i_large_size());
     textview_editable(chat->text, FALSE);
@@ -1659,16 +3089,41 @@ static void i_open_chat(App *app, const uint32_t index)
     button_OnClick(send, listener(chat, i_OnChatSend, Chat));
 
     layout = layout_create(1, 4);
-    toolbar = layout_create(1, 1);
+    toolbar = layout_create(photos == TRUE ? 2 : 1, 1);
     bottom = layout_create(2, 1);
     layout_view(layout, chat->header, 0, 0);
-    layout_textview(layout, chat->text, 0, 1);
+    plain = layout_create(1, 1);
+    rich = layout_create(1, 1);
+    layout_textview(plain, chat->text, 0, 0);
+    layout_view(rich, chat->rich, 0, 0);
+    panel_layout(chat->body, plain);
+    panel_layout(chat->body, rich);
+    panel_visible_layout(chat->body, app->rich == TRUE ? 1 : 0);
+    layout_panel(layout, chat->body, 0, 1);
     layout_layout(layout, toolbar, 0, 2);
     layout_layout(layout, bottom, 0, 3);
     layout_vmargin(layout, 0, 6);
     layout_button(toolbar, emotion, 0, 0);
-    layout_halign(toolbar, 0, 0, ekLEFT);
-    layout_hexpand(toolbar, 0);
+    if (photos == TRUE)
+    {
+        Button *photo = i_new_button();
+
+        font = i_large_font();
+        button_font(photo, font);
+        font_destroy(&font);
+        button_text(photo, "📎 Attach");
+        button_width(photo, 120 * i_scale);
+        button_OnClick(photo, listener(chat, i_OnChatPhoto, Chat));
+        layout_button(toolbar, photo, 1, 0);
+        layout_halign(toolbar, 1, 0, ekLEFT);
+        layout_hmargin(toolbar, 0, 6);
+        layout_hexpand(toolbar, 1);
+    }
+    else
+    {
+        layout_halign(toolbar, 0, 0, ekLEFT);
+        layout_hexpand(toolbar, 0);
+    }
     layout_edit(bottom, chat->input, 0, 0);
     layout_button(bottom, send, 1, 0);
     layout_hexpand(bottom, 0);
@@ -1680,10 +3135,20 @@ static void i_open_chat(App *app, const uint32_t index)
     layout_margin(layout, 12);
 
     panel = panel_create();
-    panel_layout(panel, i_layout_with_log(app, chat->window, layout, 760));
+    panel_layout(panel, i_layout_with_log(app, chat->window, layout, CAL_CHAT_WIDTH));
     window_panel(chat->window, panel);
     window_defbutton(chat->window, send);
-    i_window_size(chat->window, 880, 620);
+    if (photos == TRUE)
+        cal_drop_enable(view_native(chat->rich), i_OnDrop, chat);
+    cal_spell_enable(view_native(chat->rich));
+    chat->scale = i_scale;
+    if (i_good_size(buddy->chat_width, buddy->chat_height) == TRUE)
+        i_saved_size(chat->window, buddy->chat_width, buddy->chat_height);
+    else if (cal_settings_window_size(ekCAL_WINDOW_CHAT, &width, &height) == TRUE)
+        i_saved_size(chat->window, width, height);
+    else
+        i_window_size(chat->window, CAL_CHAT_WIDTH + 24, 640);
+    chat->opened = window_get_client_size(chat->window);
 
     app->chats[slot] = chat;
     i_refresh_chat(chat);
@@ -3116,6 +4581,13 @@ static void i_list_fonts(App *app)
         font_destroy(&app->list_small);
     app->list_font = i_large_font();
     app->list_small = font_system((font_regular_size() - 1) * i_scale, 0);
+    for (i = 0; i < 4; i += 1)
+    {
+        if (app->rich_fonts[i] != NULL)
+            font_destroy(&app->rich_fonts[i]);
+        app->rich_fonts[i] = font_system(i_large_size(), ((i & 1) != 0 ? ekFBOLD : 0)
+                                                             | ((i & 2) != 0 ? ekFITALIC : 0));
+    }
     for (i = 0; i < PHIRAP_MAX_BUDDIES; i += 1)
     {
         if (app->photos[i].image != NULL)
@@ -3135,7 +4607,9 @@ static void i_OnTextSize(SettingsForm *form, Event *e)
             i_set_text_size(size);
             i_list_fonts(form->app);
             i_refresh_table(form->app);
-            label_text(form->result, "Saved. Restart Phirap to see the size everywhere.");
+            i_write_chats(form->app);
+            label_text(form->result, "Saved. Restart to see the size everywhere.");
+            cell_enabled(form->restart, TRUE);
             i_log(form->app, "Text size changed.");
         }
         else
@@ -3143,6 +4617,78 @@ static void i_OnTextSize(SettingsForm *form, Event *e)
             label_text(form->result, "Could not save the settings.");
         }
     }
+    unref(e);
+}
+
+static void i_OnTheme(SettingsForm *form, Event *e)
+{
+    uint32_t theme = popup_get_selected(form->theme);
+
+    if (theme < 3 && theme != cal_settings_theme())
+    {
+        if (cal_settings_set_theme(theme) == TRUE)
+        {
+            label_text(form->result, "Saved. Restart to see the new theme.");
+            cell_enabled(form->restart, TRUE);
+        }
+        else
+        {
+            label_text(form->result, "Could not save the settings.");
+        }
+    }
+    unref(e);
+}
+
+static void i_OnRestart(SettingsForm *form, Event *e)
+{
+    form->restart_now = TRUE;
+    window_stop_modal(form->window, 1);
+    unref(e);
+}
+
+static void i_OnMessageStyle(SettingsForm *form, Event *e)
+{
+    bool_t rich = popup_get_selected(form->style) == 1 ? FALSE : TRUE;
+
+    if (rich != form->app->rich)
+    {
+        form->app->rich = rich;
+        i_write_chats(form->app);
+        label_text(form->result, cal_settings_set_rich(rich) == TRUE
+                                     ? "Saved." : "Could not save the settings.");
+    }
+    unref(e);
+}
+
+static void i_OnSpelling(SettingsForm *form, Event *e)
+{
+    uint32_t languages = 0;
+    char_t text[160] = "";
+    uint32_t i;
+
+    for (i = 0; i < CAL_SPELL_LANGUAGES; i += 1)
+    {
+        if (button_get_state(form->spelling[i]) != ekGUI_ON)
+            continue;
+        if (cal_spell_installed(i) != 0)
+        {
+            languages |= 1u << i;
+        }
+        else
+        {
+            button_state(form->spelling[i], ekGUI_OFF);
+            bstd_sprintf(text, sizeof(text), "The %s dictionary is missing. Install the package %s.",
+                         cal_spell_name(i), cal_spell_package(i));
+        }
+    }
+    cal_spell_choose(languages);
+    if (cal_settings_set_spelling(languages) == FALSE)
+        label_text(form->result, "The setting could not be saved.");
+    else if (text[0] != '\0')
+        label_text(form->result, text);
+    else
+        label_text(form->result, languages != 0 ? "Spell checking changed."
+                                                : "Spell checking is off.");
     unref(e);
 }
 
@@ -3172,8 +4718,15 @@ static void i_OnSettings(App *app, Event *e)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(1, 4);
-    Layout *size_row = layout_create(2, 1);
+    const bool_t themes = cal_theme_available();
+    const bool_t spelling = cal_spell_available() != 0 ? TRUE : FALSE;
+    const uint32_t spelling_row = themes == TRUE ? 3 : 2;
+    Layout *size_row = layout_create(2, spelling_row + (spelling == TRUE ? 1 : 0));
+    Layout *buttons = layout_create(2, 1);
+    Button *restart = i_new_button();
     Label *size_label = i_new_label();
+    Label *style_label = i_new_label();
+    PopUp *style = popup_create();
     PopUp *text_size = popup_create();
     Button *show_log = i_new_check();
     Label *result = i_new_label();
@@ -3185,6 +4738,10 @@ static void i_OnSettings(App *app, Event *e)
     form.window = window;
     form.show_log = show_log;
     form.text_size = text_size;
+    form.style = style;
+    form.theme = NULL;
+    form.restart = NULL;
+    form.restart_now = FALSE;
     form.result = result;
 
     window_title(window, "Settings");
@@ -3198,18 +4755,73 @@ static void i_OnSettings(App *app, Event *e)
     popup_add_elem(text_size, "Huge", NULL);
     popup_selected(text_size, cal_settings_text_size());
     popup_OnSelect(text_size, listener(&form, i_OnTextSize, SettingsForm));
+    label_text(style_label, "Message style:");
+    popup_add_elem(style, "Rich", NULL);
+    popup_add_elem(style, "Plain text", NULL);
+    popup_selected(style, app->rich == TRUE ? 0 : 1);
+    popup_OnSelect(style, listener(&form, i_OnMessageStyle, SettingsForm));
     label_text(result, "");
     button_text(close, "Close");
     button_OnClick(close, listener(&form, i_OnSettingsClose, SettingsForm));
 
     layout_label(size_row, size_label, 0, 0);
     layout_popup(size_row, text_size, 1, 0);
+    layout_label(size_row, style_label, 0, 1);
+    layout_popup(size_row, style, 1, 1);
+    layout_vmargin(size_row, 0, 8);
+    if (themes == TRUE)
+    {
+        Label *theme_label = i_new_label();
+
+        form.theme = popup_create();
+        label_text(theme_label, "Theme:");
+        popup_add_elem(form.theme, "Automatic (like the computer)", NULL);
+        popup_add_elem(form.theme, "Light", NULL);
+        popup_add_elem(form.theme, "Dark", NULL);
+        popup_selected(form.theme, cal_settings_theme());
+        popup_OnSelect(form.theme, listener(&form, i_OnTheme, SettingsForm));
+        layout_label(size_row, theme_label, 0, 2);
+        layout_popup(size_row, form.theme, 1, 2);
+        layout_vmargin(size_row, 1, 8);
+    }
+    if (spelling == TRUE)
+    {
+        Label *spelling_label = i_new_label();
+        Layout *languages = layout_create(CAL_SPELL_LANGUAGES, 1);
+        const uint32_t chosen = cal_settings_spelling();
+        uint32_t i;
+
+        label_text(spelling_label, "Check spelling:");
+        for (i = 0; i < CAL_SPELL_LANGUAGES; i += 1)
+        {
+            form.spelling[i] = i_new_check();
+            button_text(form.spelling[i], cal_spell_name(i));
+            button_state(form.spelling[i], (chosen & (1u << i)) != 0 && cal_spell_installed(i) != 0
+                                               ? ekGUI_ON : ekGUI_OFF);
+            button_OnClick(form.spelling[i], listener(&form, i_OnSpelling, SettingsForm));
+            layout_button(languages, form.spelling[i], i, 0);
+            if (i > 0)
+                layout_hmargin(languages, i - 1, 12);
+        }
+        layout_label(size_row, spelling_label, 0, spelling_row);
+        layout_layout(size_row, languages, 1, spelling_row);
+        layout_halign(size_row, 1, spelling_row, ekLEFT);
+        layout_vmargin(size_row, spelling_row - 1, 8);
+    }
+    button_text(restart, "Restart Now");
+    button_OnClick(restart, listener(&form, i_OnRestart, SettingsForm));
     layout_hmargin(size_row, 0, 8);
     layout_hexpand(size_row, 1);
     layout_layout(layout, size_row, 0, 0);
     layout_button(layout, show_log, 0, 1);
     layout_label(layout, result, 0, 2);
-    layout_button(layout, close, 0, 3);
+    layout_button(buttons, restart, 0, 0);
+    form.restart = layout_cell(buttons, 0, 0);
+    cell_enabled(form.restart, FALSE);
+    cell_visible(form.restart, themes);
+    layout_button(buttons, close, 1, 0);
+    layout_hmargin(buttons, 0, 8);
+    layout_layout(layout, buttons, 0, 3);
     layout_halign(layout, 0, 2, ekJUSTIFY);
     layout_halign(layout, 0, 3, ekRIGHT);
     layout_hsize(layout, 0, 440 * i_scale);
@@ -3224,6 +4836,11 @@ static void i_OnSettings(App *app, Event *e)
     window_modal(window, app->window);
     i_release_log(app, window);
     window_destroy(&window);
+    if (form.restart_now == TRUE)
+    {
+        app->restart = TRUE;
+        osapp_finish();
+    }
     unref(e);
 }
 
@@ -3408,12 +5025,16 @@ App *phirap_create(void)
     Layout *toolbar = layout_create(2, 1);
     Button *add;
     Panel *panel;
+    uint32_t width = 0;
+    uint32_t height = 0;
 
     i_set_text_size(cal_settings_text_size());
     add = i_new_button();
     app->backend = cal_backend_create();
     app->show_offline = TRUE;
     app->show_log = cal_settings_show_log();
+    app->rich = cal_settings_rich();
+    cal_spell_choose(cal_settings_spelling());
     i_log(app, "Phirap started.");
     i_log(app, cal_backend_xmpp_available() == TRUE
               ? "XMPP support: available." : "XMPP support: not in this build.");
@@ -3481,7 +5102,12 @@ App *phirap_create(void)
     panel = panel_create();
     panel_layout(panel, i_layout_with_log(app, app->window, layout, 310));
     window_panel(app->window, panel);
-    i_window_size(app->window, 340, 560 + i_log_height(app));
+    app->scale = i_scale;
+    if (cal_settings_window_size(ekCAL_WINDOW_MAIN, &width, &height) == TRUE)
+        i_saved_size(app->window, width, height);
+    else
+        i_window_size(app->window, 340, 560 + i_log_height(app));
+    app->opened = window_get_client_size(app->window);
     window_hotkey(app->window, ekKEY_N, ekMKEY_COMMAND, listener(app, i_OnMessage, App));
     i_build_menu(app);
     i_refresh_table(app);
@@ -3511,6 +5137,9 @@ App *phirap_create(void)
 
 void phirap_destroy(App **app)
 {
+    bool_t restart;
+    uint32_t width = 0;
+    uint32_t height = 0;
     uint32_t i;
 
     cassert_no_null(app);
@@ -3518,30 +5147,35 @@ void phirap_destroy(App **app)
 
     for (i = 0; i < CAL_MAX_CHATS; i += 1)
     {
-        Chat *chat = (*app)->chats[i];
-        if (chat != NULL)
-        {
-            window_destroy(&chat->window);
-            heap_delete(&(*app)->chats[i], Chat);
-        }
+        if ((*app)->chats[i] != NULL)
+            i_free_chat(*app, &(*app)->chats[i]);
     }
 
     if ((*app)->rows != NULL)
         free((*app)->rows);
 
+    if (i_changed_size((*app)->window, (*app)->opened, (*app)->scale, &width, &height) == TRUE)
+        cal_settings_set_window_size(ekCAL_WINDOW_MAIN, width, height);
     window_destroy(&(*app)->window);
     for (i = 0; i < PHIRAP_MAX_BUDDIES; i += 1)
     {
         if ((*app)->photos[i].image != NULL)
             image_destroy(&(*app)->photos[i].image);
     }
+    for (i = 0; i < CAL_PICTURES; i += 1)
+        i_free_picture(&(*app)->pictures[i]);
     if (i_ui_font != NULL)
         font_destroy(&i_ui_font);
     font_destroy(&(*app)->list_font);
     font_destroy(&(*app)->list_small);
+    for (i = 0; i < 4; i += 1)
+        font_destroy(&(*app)->rich_fonts[i]);
     cal_backend_store((*app)->backend);
     cal_backend_destroy(&(*app)->backend);
+    restart = (*app)->restart;
     heap_delete(app, App);
+    if (restart == TRUE)
+        cal_theme_restart();
 }
 
 static void i_log_contacts(App *app)
@@ -3628,6 +5262,15 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
                 i_refresh_chat(app->chats[i]);
         }
         cal_backend_store(app->backend);
+    }
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        Chat *chat = app->chats[i];
+
+        if (chat != NULL && chat->resize == TRUE && app->rich == TRUE
+            && i_chat_index(app, chat) < PHIRAP_MAX_BUDDIES)
+            i_layout_rich(chat, chat->shown_width);
     }
 
     links = i_links(app);

@@ -66,6 +66,9 @@ src/backend.c    messenger model and state files
 src/backend.h    only interface the GUI is allowed to use
 src/xmpp.c       optional libstrophe worker thread and event queue
 src/xmpp.h       private interface between backend.c and the XMPP backend
+src/theme.c      light or dark theme at start, restart
+src/link.c       checks web links and opens them in the browser
+src/text.c       text of any length, shared by all files
 src/telegram.c   optional TDLib JSON worker thread and event queue
 src/telegram.h   private interface between backend.c and the Telegram backend
 ```
@@ -107,7 +110,7 @@ Rules:
    - Use the TDLib JSON C API.
    - Poll updates on a worker/ticker boundary.
    - Login in steps: phone number or bot token, code, and the two-step password only if Telegram asks for it.
-   - Contacts, chats and text messages.
+   - Contacts, chats and text messages; other kinds are shown as one line.
    - Temporary real connection test with a separate per-identity TDLib test database.
    - Optional build: the app builds without `tdjson` but cannot connect to Telegram.
 

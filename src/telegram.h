@@ -17,13 +17,20 @@ typedef enum _cal_tg_event_type_t
     ekCAL_TG_EVENT_CONTACT = 0,
     ekCAL_TG_EVENT_MESSAGE,
     ekCAL_TG_EVENT_CONNECTION,
-    ekCAL_TG_EVENT_PHOTO
+    ekCAL_TG_EVENT_PHOTO,
+    ekCAL_TG_EVENT_IMAGE,
+    ekCAL_TG_EVENT_FAILED,
+    ekCAL_TG_EVENT_FILE,
+    ekCAL_TG_EVENT_PROGRESS
 } cal_tg_event_type_t;
 
 typedef enum _cal_tg_out_type_t
 {
     ekCAL_TG_OUT_MESSAGE = 0,
-    ekCAL_TG_OUT_CHAT
+    ekCAL_TG_OUT_CHAT,
+    ekCAL_TG_OUT_PHOTO,
+    ekCAL_TG_OUT_FILE,
+    ekCAL_TG_OUT_FETCH
 } cal_tg_out_type_t;
 
 typedef struct _cal_tg_event_t
@@ -32,6 +39,13 @@ typedef struct _cal_tg_event_t
     char_t name[64];
     char_t jid[128];
     char_t text[256];
+    char_t *body;
+    char_t *marks;
+    char_t id[32];
+    uint32_t width;
+    uint32_t height;
+    char_t *remote;
+    uint64_t size;
 } CalTelegramEvent;
 
 typedef struct _cal_tg_out_t
@@ -40,6 +54,13 @@ typedef struct _cal_tg_out_t
     char_t name[64];
     char_t jid[128];
     char_t text[256];
+    char_t *body;
+    char_t *path;
+    uint32_t width;
+    uint32_t height;
+    uint32_t seconds;
+    bool_t video;
+    char_t id[32];
 } CalTelegramOut;
 
 TelegramBackend *cal_telegram_create(void);
@@ -56,6 +77,12 @@ bool_t cal_telegram_login_send(TelegramBackend *backend, const char_t *secret);
 bool_t cal_telegram_is_connected(const TelegramBackend *backend);
 bool_t cal_telegram_pop_event(TelegramBackend *backend, CalTelegramEvent *event);
 bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const char_t *text);
+bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, const char_t *path,
+                               const uint32_t width, const uint32_t height, const char_t *caption);
+bool_t cal_telegram_send_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                              const CalFile *file);
+bool_t cal_telegram_fetch_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                               const char_t *remote);
 bool_t cal_telegram_set_status(TelegramBackend *backend, const cal_status_t status,
                                const char_t *text);
 bool_t cal_telegram_add_buddy(TelegramBackend *backend, const char_t *chat_id,

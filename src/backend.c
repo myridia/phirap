@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "text.h"
 
 #include "xmpp.h"
 #include "telegram.h"
@@ -30,6 +31,7 @@
 #define CAL_LINE_MAX 2048
 #define CAL_FIELD_MAX PHIRAP_MAX_TEXT
 #define CAL_MAX_MOVED_FILES 64
+#define CAL_DROP_MESSAGES 128
 #define CAL_MAX_FILE_NAME 256
 
 typedef struct _account_store_t
@@ -91,12 +93,46 @@ static void i_init_buddy(CalBuddy *buddy, const uint32_t account, const char_t *
     buddy->photo_version = i_next_photo_version();
 }
 
+static void i_free_message(CalMessage *message)
+{
+    cal_text_free(&message->text);
+    cal_text_free(&message->marks);
+    cal_text_free(&message->image);
+    cal_text_free(&message->file);
+    cal_text_free(&message->remote);
+}
+
+static void i_free_messages(CalBuddy *buddy)
+{
+    uint32_t i;
+
+    if (buddy->messages == NULL)
+        return;
+    for (i = 0; i < buddy->message_count; i += 1)
+        i_free_message(&buddy->messages[i]);
+    heap_delete_n(&buddy->messages, buddy->message_size, CalMessage);
+    buddy->message_count = 0;
+    buddy->message_size = 0;
+}
+
+static void i_drop_old_messages(CalBuddy *buddy)
+{
+    uint32_t left = buddy->message_count - CAL_DROP_MESSAGES;
+    uint32_t i;
+
+    for (i = 0; i < CAL_DROP_MESSAGES; i += 1)
+        i_free_message(&buddy->messages[i]);
+    memmove(buddy->messages, buddy->messages + CAL_DROP_MESSAGES, left * sizeof(CalMessage));
+    memset(buddy->messages + left, 0, CAL_DROP_MESSAGES * sizeof(CalMessage));
+    buddy->message_count = left;
+}
+
 static CalMessage *i_new_message(CalBuddy *buddy)
 {
     CalMessage *message;
 
     if (buddy->message_count >= PHIRAP_MAX_MESSAGES)
-        return NULL;
+        i_drop_old_messages(buddy);
     if (buddy->message_count >= buddy->message_size)
     {
         uint32_t size = buddy->message_size == 0 ? 16 : buddy->message_size * 2;
@@ -126,8 +162,7 @@ static void i_remove_buddies(Backend *backend, const uint32_t account)
 
         if (buddy->account == account)
         {
-            if (buddy->messages != NULL)
-                heap_delete_n(&buddy->messages, buddy->message_size, CalMessage);
+            i_free_messages(buddy);
         }
         else
         {
@@ -155,22 +190,24 @@ static Session *i_session(const Backend *backend, const uint32_t id)
     return NULL;
 }
 
-static void i_add_message(Backend *backend, const uint32_t index, const bool_t own,
-                          const char_t *text)
+static CalMessage *i_add_message(Backend *backend, const uint32_t index, const bool_t own,
+                                 const char_t *text, const char_t *marks)
 {
     CalBuddy *buddy;
     CalMessage *message;
     Session *session;
+    char_t *copy;
     time_t now;
     struct tm *local;
 
     if (backend == NULL || index >= backend->count || text == NULL || text[0] == '\0')
-        return;
+        return NULL;
 
     buddy = &backend->buddies[index];
+    copy = cal_text_copy(text);
+    if (copy == NULL)
+        return NULL;
     message = i_new_message(buddy);
-    if (message == NULL)
-        return;
 
     now = time(NULL);
     local = localtime(&now);
@@ -180,11 +217,13 @@ static void i_add_message(Backend *backend, const uint32_t index, const bool_t o
     else
         bstd_sprintf(message->time, sizeof(message->time), "%s", "--:--");
     bstd_sprintf(message->sender, sizeof(message->sender), "%s", own ? "me" : buddy->name);
-    bstd_sprintf(message->text, sizeof(message->text), "%s", text);
+    message->text = copy;
+    message->marks = cal_text_copy(marks);
     message->own = own;
     session = i_session(backend, buddy->account);
     if (session != NULL)
         session->dirty = TRUE;
+    return message;
 }
 
 static void i_push_event(Backend *backend, Session *session, const uint32_t buddy,
@@ -370,7 +409,7 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
             uint32_t index = i_contact(backend, session, "", event.jid, ekCAL_AVAILABLE, "");
             if (index < PHIRAP_MAX_BUDDIES)
             {
-                i_add_message(backend, index, FALSE, event.text);
+                i_add_message(backend, index, FALSE, event.body, NULL);
                 i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, "Message received");
             }
         }
@@ -378,7 +417,66 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
         {
             i_connection_changed(backend, session, event.text);
         }
+        cal_text_free(&event.body);
     }
+}
+
+static CalMessage *i_find_message(Backend *backend, const uint32_t index, const char_t *id)
+{
+    CalBuddy *buddy;
+    uint32_t i;
+
+    if (index >= backend->count || id[0] == '\0' || strcmp(id, "-") == 0)
+        return NULL;
+    buddy = &backend->buddies[index];
+    for (i = buddy->message_count; i > 0; i -= 1)
+    {
+        if (strcmp(buddy->messages[i - 1].id, id) == 0)
+            return &buddy->messages[i - 1];
+    }
+    return NULL;
+}
+
+static void i_set_image(Backend *backend, Session *session, const char_t *handle, const char_t *id,
+                        const char_t *path)
+{
+    uint32_t index = i_find_buddy(backend, session->id, handle);
+    CalMessage *message = i_find_message(backend, index, id);
+
+    if (message == NULL)
+        return;
+    cal_text_free(&message->image);
+    message->image = cal_text_copy(path);
+    backend->buddies[index].image_version += 1;
+    i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+}
+
+static void i_set_file(Backend *backend, Session *session, const CalTelegramEvent *event)
+{
+    uint32_t index = i_find_buddy(backend, session->id, event->jid);
+    CalMessage *message = i_find_message(backend, index, event->id);
+
+    if (message != NULL)
+    {
+        if (event->type == ekCAL_TG_EVENT_FILE)
+        {
+            cal_text_free(&message->file);
+            message->file = cal_text_copy(event->body);
+            message->progress = 0;
+        }
+        else
+        {
+            message->progress = event->type == ekCAL_TG_EVENT_FAILED ? PHIRAP_PROGRESS_FAILED
+                                                                     : event->width;
+        }
+    }
+    if (index >= backend->count)
+        return;
+    if (event->type == ekCAL_TG_EVENT_FAILED)
+        i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE,
+                     "Telegram could not deliver a message or file");
+    else
+        i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
 }
 
 static void i_poll_telegram_events(Backend *backend, Session *session)
@@ -407,14 +505,35 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
             uint32_t index = i_contact(backend, session, "", event.jid, ekCAL_AVAILABLE, "");
             if (index < PHIRAP_MAX_BUDDIES)
             {
-                i_add_message(backend, index, FALSE, event.text);
+                CalMessage *message = i_add_message(backend, index, FALSE, event.body, event.marks);
+
+                if (message != NULL)
+                {
+                    bstd_sprintf(message->id, sizeof(message->id), "%s", event.id);
+                    message->image_width = event.width;
+                    message->image_height = event.height;
+                    message->remote = cal_text_copy(event.remote);
+                    message->size = event.size;
+                }
                 i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, "Message received");
             }
+        }
+        else if (event.type == ekCAL_TG_EVENT_IMAGE)
+        {
+            i_set_image(backend, session, event.jid, event.id, event.body);
+        }
+        else if (event.type == ekCAL_TG_EVENT_FAILED || event.type == ekCAL_TG_EVENT_FILE
+                 || event.type == ekCAL_TG_EVENT_PROGRESS)
+        {
+            i_set_file(backend, session, &event);
         }
         else if (event.type == ekCAL_TG_EVENT_CONNECTION)
         {
             i_connection_changed(backend, session, event.text);
         }
+        cal_text_free(&event.body);
+        cal_text_free(&event.marks);
+        cal_text_free(&event.remote);
     }
 }
 
@@ -1488,7 +1607,8 @@ static bool_t i_store_session(const Backend *backend, const Session *session)
         fputc('|', file);
         fprintf(file, "%u|", (unsigned)buddy->status);
         i_write_escaped(file, buddy->status_text);
-        fprintf(file, "|%u|\n", (unsigned)buddy->message_count);
+        fprintf(file, "|%u|%u|%u|\n", (unsigned)buddy->message_count,
+                (unsigned)buddy->chat_width, (unsigned)buddy->chat_height);
 
         for (j = 0; j < buddy->message_count; j += 1)
         {
@@ -1500,17 +1620,61 @@ static bool_t i_store_session(const Backend *backend, const Session *session)
             i_write_escaped(file, message->sender);
             fprintf(file, "|%u|", message->own ? 1u : 0u);
             i_write_escaped(file, message->text);
-            fputs("|\n", file);
+            fputc('|', file);
+            i_write_escaped(file, message->marks);
+            fputc('|', file);
+            i_write_escaped(file, message->image);
+            fprintf(file, "|%u|%u|", (unsigned)message->image_width,
+                    (unsigned)message->image_height);
+            i_write_escaped(file, message->file);
+            fputc('|', file);
+            i_write_escaped(file, message->remote);
+            fputc('|', file);
+            i_write_escaped(file, message->id);
+            fprintf(file, "|%llu|\n", (unsigned long long)message->size);
         }
     }
 
     return fclose(file) == 0 ? TRUE : FALSE;
 }
 
+static char_t *i_message_field(const char_t *line, const uint32_t index)
+{
+    const char_t *p = line;
+    uint32_t field = 0;
+    size_t size;
+    char_t *raw;
+    char_t *text;
+
+    while (*p != '\0' && field < index)
+    {
+        if (*p == '\\' && p[1] != '\0')
+            p += 1;
+        else if (*p == '|')
+            field += 1;
+        p += 1;
+    }
+    raw = cal_text_copy(p);
+    if (raw == NULL)
+        return NULL;
+    for (size = 0; raw[size] != '\0' && raw[size] != '|'; size += 1)
+    {
+        if (raw[size] == '\\' && raw[size + 1] != '\0')
+            size += 1;
+    }
+    raw[size] = '\0';
+    text = (char_t *)malloc(size + 1);
+    if (text != NULL)
+        i_unescape(raw, text, (uint32_t)(size + 1));
+    cal_text_free(&raw);
+    return text;
+}
+
 static void i_restore_session(Backend *backend, const Session *session, const bool_t with_status)
 {
     char_t path[1200];
-    char_t line[CAL_LINE_MAX];
+    char_t *line = NULL;
+    size_t line_size = 0;
     char_t fields[8][CAL_FIELD_MAX];
     CalBuddy *buddy = NULL;
     bool_t own_file = FALSE;
@@ -1524,7 +1688,7 @@ static void i_restore_session(Backend *backend, const Session *session, const bo
     if (file == NULL)
         return;
 
-    while (fgets(line, sizeof(line), file) != NULL)
+    while (cal_text_line(file, &line, &line_size) == TRUE)
     {
         uint32_t nfields;
 
@@ -1554,24 +1718,48 @@ static void i_restore_session(Backend *backend, const Session *session, const bo
             buddy = &backend->buddies[backend->count];
             i_init_buddy(buddy, session->id, fields[1][0] != '\0' ? fields[1] : fields[2],
                          fields[2], i_parse_status(fields[3]), fields[4]);
+            if (nfields >= 9)
+            {
+                buddy->chat_width = (uint32_t)strtoul(fields[6], NULL, 10);
+                buddy->chat_height = (uint32_t)strtoul(fields[7], NULL, 10);
+            }
             backend->count += 1;
         }
         else if (strcmp(fields[0], "M") == 0 && nfields >= 6)
         {
             CalMessage *message;
+            char_t *text;
 
             if (buddy == NULL || fields[2][0] == '\0' || fields[4][0] == '\0')
                 continue;
-            message = i_new_message(buddy);
-            if (message == NULL)
+            text = i_message_field(line, 4);
+            if (text == NULL)
                 continue;
+            message = i_new_message(buddy);
             bstd_sprintf(message->time, sizeof(message->time), "%s", fields[1]);
             bstd_sprintf(message->sender, sizeof(message->sender), "%s", fields[2]);
             message->own = strcmp(fields[3], "1") == 0 ? TRUE : FALSE;
-            bstd_sprintf(message->text, sizeof(message->text), "%s", fields[4]);
+            message->text = text;
+            message->marks = i_message_field(line, 5);
+            message->image = i_message_field(line, 6);
+            text = i_message_field(line, 7);
+            message->image_width = text != NULL ? (uint32_t)strtoul(text, NULL, 10) : 0;
+            cal_text_free(&text);
+            text = i_message_field(line, 8);
+            message->image_height = text != NULL ? (uint32_t)strtoul(text, NULL, 10) : 0;
+            cal_text_free(&text);
+            message->file = i_message_field(line, 9);
+            message->remote = i_message_field(line, 10);
+            text = i_message_field(line, 11);
+            bstd_sprintf(message->id, sizeof(message->id), "%s", text != NULL ? text : "");
+            cal_text_free(&text);
+            text = i_message_field(line, 12);
+            message->size = text != NULL ? (uint64_t)strtoull(text, NULL, 10) : 0;
+            cal_text_free(&text);
         }
     }
 
+    cal_text_free(&line);
     fclose(file);
 }
 
@@ -1705,12 +1893,7 @@ void cal_backend_destroy(Backend **backend)
     for (i = 0; i < (*backend)->nsessions; i += 1)
         i_session_close(&(*backend)->sessions[i]);
     for (i = 0; i < (*backend)->count; i += 1)
-    {
-        CalBuddy *buddy = &(*backend)->buddies[i];
-
-        if (buddy->messages != NULL)
-            heap_delete_n(&buddy->messages, buddy->message_size, CalMessage);
-    }
+        i_free_messages(&(*backend)->buddies[i]);
     heap_delete(backend, Backend);
 }
 
@@ -1913,8 +2096,147 @@ bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *te
     {
         return FALSE;
     }
-    i_add_message(backend, index, TRUE, text);
+    i_add_message(backend, index, TRUE, text, NULL);
     return TRUE;
+}
+
+bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index)
+{
+    const Session *session;
+
+    if (backend == NULL || index >= backend->count)
+        return FALSE;
+    session = i_session(backend, backend->buddies[index].account);
+    return session != NULL ? i_is_telegram(session->account.protocol) : FALSE;
+}
+
+bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char_t *path,
+                              const uint32_t width, const uint32_t height, const char_t *caption)
+{
+    const CalBuddy *buddy;
+    const Session *session;
+    CalMessage *message;
+    char_t *text;
+
+    if (cal_backend_can_send_photo(backend, index) == FALSE)
+        return FALSE;
+    buddy = &backend->buddies[index];
+    session = i_session(backend, buddy->account);
+    if (i_session_online(session) == FALSE
+        || cal_telegram_send_photo(session->telegram, buddy->handle, path, width, height,
+                                   caption) == FALSE)
+        return FALSE;
+    text = cal_text_format("%s%s%s", PHIRAP_PHOTO_LABEL, caption[0] != '\0' ? ": " : "", caption);
+    message = i_add_message(backend, index, TRUE, text, NULL);
+    cal_text_free(&text);
+    if (message != NULL)
+    {
+        message->image = cal_text_copy(path);
+        message->image_width = width;
+        message->image_height = height;
+    }
+    return TRUE;
+}
+
+static const char_t *i_file_name(const char_t *path)
+{
+    const char_t *name = path;
+
+    for (; *path != '\0'; path += 1)
+    {
+        if ((*path == '/' || *path == '\\') && path[1] != '\0')
+            name = path + 1;
+    }
+    return name;
+}
+
+bool_t cal_backend_send_file(Backend *backend, const uint32_t index, const CalFile *file)
+{
+    static uint32_t number = 0;
+    const CalBuddy *buddy;
+    const Session *session;
+    CalMessage *message;
+    char_t id[32];
+    char_t *text;
+
+    if (cal_backend_can_send_photo(backend, index) == FALSE)
+        return FALSE;
+    buddy = &backend->buddies[index];
+    session = i_session(backend, buddy->account);
+    number += 1;
+    bstd_sprintf(id, sizeof(id), "own-%lu-%u", (unsigned long)time(NULL), (unsigned)number);
+    if (i_session_online(session) == FALSE
+        || cal_telegram_send_file(session->telegram, buddy->handle, id, file) == FALSE)
+        return FALSE;
+    text = cal_text_format("%s %s%s%s", file->video == TRUE ? "🎬 Video" : "📄 File",
+                           i_file_name(file->path), file->caption[0] != '\0' ? ": " : "",
+                           file->caption);
+    message = i_add_message(backend, index, TRUE, text, NULL);
+    cal_text_free(&text);
+    if (message != NULL)
+    {
+        bstd_sprintf(message->id, sizeof(message->id), "%s", id);
+        message->file = cal_text_copy(file->path);
+        message->size = file->size;
+        message->progress = 1;
+    }
+    return TRUE;
+}
+
+bool_t cal_backend_fetch_file(Backend *backend, const uint32_t index, const uint32_t message)
+{
+    const Session *session;
+    CalMessage *found;
+
+    if (cal_backend_can_send_photo(backend, index) == FALSE
+        || message >= backend->buddies[index].message_count)
+        return FALSE;
+    found = &backend->buddies[index].messages[message];
+    session = i_session(backend, backend->buddies[index].account);
+    if (found->remote == NULL || found->remote[0] == '\0' || found->id[0] == '\0'
+        || i_session_online(session) == FALSE
+        || cal_telegram_fetch_file(session->telegram, backend->buddies[index].handle, found->id,
+                                   found->remote) == FALSE)
+        return FALSE;
+    found->progress = 1;
+    return TRUE;
+}
+
+bool_t cal_backend_sent_photo_path(char_t *path, const uint32_t size)
+{
+    static uint32_t number = 0;
+    char_t dir[1024];
+
+    if (i_config_dir(dir, sizeof(dir)) == FALSE || strlen(dir) + 64 > size)
+        return FALSE;
+    number += 1;
+#if defined(_WIN32)
+    bstd_sprintf(path, size, "%s\\photos", dir);
+    CAL_CREATE_DIR(path);
+    bstd_sprintf(path, size, "%s\\photos\\sent-%lu-%u.jpg", dir, (unsigned long)time(NULL),
+                 (unsigned)number);
+#else
+    bstd_sprintf(path, size, "%s/photos", dir);
+    CAL_CREATE_DIR(path);
+    bstd_sprintf(path, size, "%s/photos/sent-%lu-%u.jpg", dir, (unsigned long)time(NULL),
+                 (unsigned)number);
+#endif
+    return TRUE;
+}
+
+bool_t cal_backend_set_chat_size(Backend *backend, const uint32_t index, const uint32_t width,
+                                 const uint32_t height)
+{
+    Session *session;
+
+    if (backend == NULL || index >= backend->count)
+        return FALSE;
+    backend->buddies[index].chat_width = width;
+    backend->buddies[index].chat_height = height;
+    session = i_session(backend, backend->buddies[index].account);
+    if (session != NULL)
+        session->dirty = TRUE;
+    return cal_backend_store(backend);
 }
 
 uint32_t cal_backend_message_count(const Backend *backend, const uint32_t index)
@@ -2181,14 +2503,27 @@ static bool_t i_settings_path(char_t *out, const uint32_t size)
     return TRUE;
 }
 
-static void i_read_settings(bool_t *show_log, uint32_t *text_size)
+typedef struct _settings_t
+{
+    bool_t show_log;
+    bool_t rich;
+    uint32_t text_size;
+    uint32_t theme;
+    uint32_t spelling;
+    uint32_t width[2];
+    uint32_t height[2];
+} Settings;
+
+static void i_read_settings(Settings *settings)
 {
     char_t path[1200];
     char_t line[128];
     FILE *file;
 
-    *show_log = TRUE;
-    *text_size = 0;
+    memset(settings, 0, sizeof(*settings));
+    settings->show_log = TRUE;
+    settings->rich = TRUE;
+    settings->spelling = 3;
     if (i_settings_path(path, sizeof(path)) == FALSE)
         return;
     file = fopen(path, "rb");
@@ -2196,15 +2531,34 @@ static void i_read_settings(bool_t *show_log, uint32_t *text_size)
         return;
     while (fgets(line, sizeof(line), file) != NULL)
     {
-        if (strncmp(line, "show_log=", 9) == 0)
-            *show_log = line[9] == '0' ? FALSE : TRUE;
+        unsigned int width = 0;
+        unsigned int height = 0;
+
+        if (sscanf(line, "main_window=%ux%u", &width, &height) == 2)
+        {
+            settings->width[ekCAL_WINDOW_MAIN] = width;
+            settings->height[ekCAL_WINDOW_MAIN] = height;
+        }
+        else if (sscanf(line, "chat_window=%ux%u", &width, &height) == 2)
+        {
+            settings->width[ekCAL_WINDOW_CHAT] = width;
+            settings->height[ekCAL_WINDOW_CHAT] = height;
+        }
+        else if (strncmp(line, "show_log=", 9) == 0)
+            settings->show_log = line[9] == '0' ? FALSE : TRUE;
+        else if (strncmp(line, "rich=", 5) == 0)
+            settings->rich = line[5] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "text_size=", 10) == 0 && line[10] >= '0' && line[10] <= '3')
-            *text_size = (uint32_t)(line[10] - '0');
+            settings->text_size = (uint32_t)(line[10] - '0');
+        else if (strncmp(line, "theme=", 6) == 0 && line[6] >= '0' && line[6] <= '2')
+            settings->theme = (uint32_t)(line[6] - '0');
+        else if (strncmp(line, "spelling=", 9) == 0 && line[9] >= '0' && line[9] <= '7')
+            settings->spelling = (uint32_t)(line[9] - '0');
     }
     fclose(file);
 }
 
-static bool_t i_write_settings(const bool_t show_log, const uint32_t text_size)
+static bool_t i_write_settings(const Settings *settings)
 {
     char_t path[1200];
     FILE *file;
@@ -2215,8 +2569,15 @@ static bool_t i_write_settings(const bool_t show_log, const uint32_t text_size)
     file = fopen(path, "wb");
     if (file == NULL)
         return FALSE;
-    written = fprintf(file, "show_log=%d\ntext_size=%u\n", show_log == TRUE ? 1 : 0,
-                      (unsigned int)text_size);
+    written = fprintf(file, "show_log=%d\ntext_size=%u\nrich=%d\ntheme=%u\nspelling=%u\n"
+                      "main_window=%ux%u\nchat_window=%ux%u\n",
+                      settings->show_log == TRUE ? 1 : 0, (unsigned int)settings->text_size,
+                      settings->rich == TRUE ? 1 : 0, (unsigned int)settings->theme,
+                      (unsigned int)settings->spelling,
+                      (unsigned int)settings->width[ekCAL_WINDOW_MAIN],
+                      (unsigned int)settings->height[ekCAL_WINDOW_MAIN],
+                      (unsigned int)settings->width[ekCAL_WINDOW_CHAT],
+                      (unsigned int)settings->height[ekCAL_WINDOW_CHAT]);
     if (fclose(file) != 0 || written < 0)
         return FALSE;
     return TRUE;
@@ -2224,36 +2585,105 @@ static bool_t i_write_settings(const bool_t show_log, const uint32_t text_size)
 
 bool_t cal_settings_show_log(void)
 {
-    bool_t show_log;
-    uint32_t text_size;
+    Settings settings;
 
-    i_read_settings(&show_log, &text_size);
-    return show_log;
+    i_read_settings(&settings);
+    return settings.show_log;
 }
 
 bool_t cal_settings_set_show_log(const bool_t show)
 {
-    bool_t show_log;
-    uint32_t text_size;
+    Settings settings;
 
-    i_read_settings(&show_log, &text_size);
-    return i_write_settings(show, text_size);
+    i_read_settings(&settings);
+    settings.show_log = show;
+    return i_write_settings(&settings);
 }
 
 uint32_t cal_settings_text_size(void)
 {
-    bool_t show_log;
-    uint32_t text_size;
+    Settings settings;
 
-    i_read_settings(&show_log, &text_size);
-    return text_size;
+    i_read_settings(&settings);
+    return settings.text_size;
 }
 
 bool_t cal_settings_set_text_size(const uint32_t size)
 {
-    bool_t show_log;
-    uint32_t text_size;
+    Settings settings;
 
-    i_read_settings(&show_log, &text_size);
-    return i_write_settings(show_log, size);
+    i_read_settings(&settings);
+    settings.text_size = size;
+    return i_write_settings(&settings);
+}
+
+bool_t cal_settings_rich(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.rich;
+}
+
+bool_t cal_settings_set_rich(const bool_t rich)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.rich = rich;
+    return i_write_settings(&settings);
+}
+
+uint32_t cal_settings_spelling(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.spelling;
+}
+
+bool_t cal_settings_set_spelling(const uint32_t languages)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.spelling = languages & 7;
+    return i_write_settings(&settings);
+}
+
+uint32_t cal_settings_theme(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.theme;
+}
+
+bool_t cal_settings_set_theme(const uint32_t theme)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.theme = theme;
+    return i_write_settings(&settings);
+}
+
+bool_t cal_settings_window_size(const cal_window_t window, uint32_t *width, uint32_t *height)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    *width = settings.width[window];
+    *height = settings.height[window];
+    return *width >= 200 && *width <= 10000 && *height >= 200 && *height <= 10000 ? TRUE : FALSE;
+}
+
+bool_t cal_settings_set_window_size(const cal_window_t window, const uint32_t width, const uint32_t height)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.width[window] = width;
+    settings.height[window] = height;
+    return i_write_settings(&settings);
 }

@@ -57,10 +57,10 @@ Manual equivalents:
 
 ```bash
 # Debian/Ubuntu
-sudo apt install build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf
+sudo apt install build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev
 
 # Fedora
-sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf
+sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel
 
 # macOS
 brew install cmake git pkg-config openssl@3 expat libstrophe curl cjson tdlib
@@ -93,7 +93,14 @@ Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use
 - About dialog and platform-style app menu
 - One state file per protocol and account name (`state-xmpp.txt` / `state-xmpp-NAME.txt` or `state-telegram.txt` / `state-telegram-NAME.txt`) for status, buddies and recent messages
 - XMPP worker thread with roster, presence and direct-message events
-- Telegram worker thread with chats and incoming text-message events
+- Telegram worker thread with chats and incoming message events
+- Photos, voice messages, files, stickers and other kinds arrive as one line of text, for example "📷 Photo: caption" or "📄 File invoice.pdf"
+- **Settings → Message style**: *Rich* shows bubbles with bold and italic text and links that open in the browser; *Plain text* shows simple lines. A right-click on a bubble copies the message or the link
+- **Settings → Check spelling** (Linux): wrong words get a red wavy line in the write box, and a right-click offers suggestions and **Add to dictionary**. English, German and Spanish can be checked together; a word is right if one of them knows it. The dictionaries are the installed `hunspell-*` packages, and no text leaves the computer
+- **Settings → Theme**: *Automatic*, *Light* or *Dark* (Linux; macOS follows the system), with a **Restart Now** button
+- Telegram photos show inside the chat (a click opens them large); **📎 Attach** sends a photo, an MP4 video or any other file up to 2 GB with an optional text; on Linux files can also be dropped into the chat. Received videos, voice messages and files are downloaded with a click
+- The main window remembers its size, and every contact has their own chat window size
+- Messages of any length; Telegram allows about 4000 characters per message, so longer ones are sent in parts
 
 ## Structure
 

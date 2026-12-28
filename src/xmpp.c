@@ -1,4 +1,5 @@
 #include "xmpp.h"
+#include "text.h"
 
 #include <nappgui.h>
 #include <core/core.h>
@@ -38,6 +39,26 @@ struct _xmpp_backend_t
     bool_t connected;
 #endif
 };
+
+static void i_clear_queues(XmppBackend *backend)
+{
+    bmutex_lock(backend->mutex);
+    while (backend->event_head != backend->event_tail)
+    {
+        cal_text_free(&backend->events[backend->event_head].body);
+        backend->event_head = (backend->event_head + 1) % CAL_XMPP_MAX_EVENTS;
+    }
+    while (backend->out_head != backend->out_tail)
+    {
+        cal_text_free(&backend->outgoing[backend->out_head].body);
+        backend->out_head = (backend->out_head + 1) % CAL_XMPP_MAX_OUT;
+    }
+    backend->event_head = 0;
+    backend->event_tail = 0;
+    backend->out_head = 0;
+    backend->out_tail = 0;
+    bmutex_unlock(backend->mutex);
+}
 
 static bool_t i_push_event(XmppBackend *backend, const CalXmppEvent *event)
 {
@@ -337,14 +358,17 @@ static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
         bmutex_unlock(backend->mutex);
 
         if (connected == FALSE)
+        {
+            cal_text_free(&item.body);
             continue;
+        }
 
         if (item.type == ekCAL_XMPP_OUT_MESSAGE)
         {
             xmpp_stanza_t *message = xmpp_message_new(ctx, "chat", item.jid, NULL);
             if (message != NULL)
             {
-                xmpp_message_set_body(message, item.text);
+                xmpp_message_set_body(message, item.body);
                 xmpp_send(backend->conn, message);
                 xmpp_stanza_release(message);
             }
@@ -357,6 +381,7 @@ static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
         {
             i_send_roster_add(backend, item.jid, item.name);
         }
+        cal_text_free(&item.body);
     }
 
     return 1;
@@ -606,14 +631,94 @@ static int i_iq_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata
     return 1;
 }
 
+static const char_t *i_file_label(const char_t *url)
+{
+    static const char_t *photos[] = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic"};
+    static const char_t *sounds[] = {".ogg", ".oga", ".opus", ".m4a", ".mp3", ".aac"};
+    static const char_t *videos[] = {".mp4", ".webm", ".mov", ".3gp"};
+    size_t end = strcspn(url, "?#");
+    char_t ending[8];
+    size_t start = end;
+    size_t n;
+    uint32_t i;
+
+    while (start > 0 && url[start - 1] != '.' && url[start - 1] != '/')
+        start -= 1;
+    if (start == 0 || url[start - 1] != '.' || end - start + 2 > sizeof(ending))
+        return "📄 File";
+    start -= 1;
+    for (n = 0; start + n < end; n += 1)
+    {
+        char_t c = url[start + n];
+
+        ending[n] = c >= 'A' && c <= 'Z' ? (char_t)(c + 32) : c;
+    }
+    ending[n] = '\0';
+    for (i = 0; i < sizeof(photos) / sizeof(photos[0]); i += 1)
+    {
+        if (strcmp(ending, photos[i]) == 0)
+            return "📷 Photo";
+    }
+    for (i = 0; i < sizeof(sounds) / sizeof(sounds[0]); i += 1)
+    {
+        if (strcmp(ending, sounds[i]) == 0)
+            return "🎤 Sound";
+    }
+    for (i = 0; i < sizeof(videos) / sizeof(videos[0]); i += 1)
+    {
+        if (strcmp(ending, videos[i]) == 0)
+            return "🎬 Video";
+    }
+    return "📄 File";
+}
+
+static char_t *i_child_text(xmpp_ctx_t *ctx, xmpp_stanza_t *stanza, const char_t *name)
+{
+    xmpp_stanza_t *child = stanza != NULL ? xmpp_stanza_get_child_by_name(stanza, name) : NULL;
+    char_t *text = child != NULL ? xmpp_stanza_get_text(child) : NULL;
+    char_t *copy = NULL;
+
+    if (text != NULL)
+    {
+        if (text[0] != '\0')
+            copy = cal_text_copy(text);
+        xmpp_free(ctx, text);
+    }
+    return copy;
+}
+
+static char_t *i_message_text(xmpp_ctx_t *ctx, xmpp_stanza_t *stanza)
+{
+    char_t *body = i_child_text(ctx, stanza, "body");
+    char_t *url = i_child_text(ctx, xmpp_stanza_get_child_by_ns(stanza, "jabber:x:oob"), "url");
+    xmpp_stanza_t *encrypted;
+
+    if (url != NULL)
+    {
+        char_t *text;
+
+        if (body == NULL || strcmp(body, url) == 0)
+            text = cal_text_format("%s: %s", i_file_label(url), url);
+        else
+            text = cal_text_format("%s\n%s: %s", body, i_file_label(url), url);
+        cal_text_free(&body);
+        cal_text_free(&url);
+        return text;
+    }
+    if (body != NULL)
+        return body;
+    encrypted = xmpp_stanza_get_child_by_name(stanza, "encrypted");
+    if (encrypted != NULL && xmpp_stanza_get_child_by_name(encrypted, "payload") != NULL)
+        return cal_text_copy("🔒 Encrypted message. Phirap cannot read it yet.");
+    return NULL;
+}
+
 static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
     xmpp_ctx_t *ctx = xmpp_conn_get_context(conn);
     const char_t *from = xmpp_stanza_get_from(stanza);
     const char_t *type = xmpp_stanza_get_type(stanza);
-    xmpp_stanza_t *body;
-    char_t *text;
     char_t *bare;
     CalXmppEvent event;
 
@@ -622,25 +727,16 @@ static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *use
     if (type != NULL && strcmp(type, "error") == 0)
         return 1;
 
-    body = xmpp_stanza_get_child_by_name(stanza, "body");
-    if (body == NULL)
+    memset(&event, 0, sizeof(event));
+    event.body = i_message_text(ctx, stanza);
+    if (event.body == NULL)
         return 1;
-
-    text = xmpp_stanza_get_text(body);
-    if (text == NULL || text[0] == '\0')
-    {
-        if (text != NULL)
-            xmpp_free(ctx, text);
-        return 1;
-    }
 
     bare = xmpp_jid_bare(ctx, from);
-    memset(&event, 0, sizeof(event));
     event.type = ekCAL_XMPP_EVENT_MESSAGE;
     bstd_sprintf(event.jid, sizeof(event.jid), "%s", bare != NULL ? bare : from);
-    bstd_sprintf(event.text, sizeof(event.text), "%s", text);
-    i_push_event(backend, &event);
-    xmpp_free(ctx, text);
+    if (i_push_event(backend, &event) == FALSE)
+        cal_text_free(&event.body);
     if (bare != NULL)
         xmpp_free(ctx, bare);
 
@@ -788,6 +884,7 @@ void cal_xmpp_destroy(XmppBackend **backend)
 #if PHIRAP_HAVE_XMPP
     i_stop_thread(*backend);
 #endif
+    i_clear_queues(*backend);
     bmutex_close(&(*backend)->mutex);
     heap_delete(backend, XmppBackend);
 }
@@ -817,11 +914,8 @@ bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *p
                  server != NULL ? server : "");
     backend->connected = FALSE;
     backend->running = TRUE;
-    backend->event_head = 0;
-    backend->event_tail = 0;
-    backend->out_head = 0;
-    backend->out_tail = 0;
     bmutex_unlock(backend->mutex);
+    i_clear_queues(backend);
 
     backend->thread = bthread_create(i_thread_main, backend, XmppBackend);
     if (backend->thread == NULL)
@@ -971,8 +1065,13 @@ bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *text
     memset(&item, 0, sizeof(item));
     item.type = ekCAL_XMPP_OUT_MESSAGE;
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", jid);
-    bstd_sprintf(item.text, sizeof(item.text), "%s", text);
-    return i_push_out(backend, &item);
+    item.body = cal_text_copy(text);
+    if (item.body == NULL)
+        return FALSE;
+    if (i_push_out(backend, &item) == TRUE)
+        return TRUE;
+    cal_text_free(&item.body);
+    return FALSE;
 }
 
 bool_t cal_xmpp_set_status(XmppBackend *backend, const cal_status_t status, const char_t *text)

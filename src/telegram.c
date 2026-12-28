@@ -1,4 +1,5 @@
 #include "telegram.h"
+#include "text.h"
 
 #include <nappgui.h>
 #include <core/core.h>
@@ -29,6 +30,9 @@
 #endif
 
 #if PHIRAP_HAVE_TELEGRAM
+#define CAL_TG_MESSAGE_UNITS 4000
+#define CAL_TG_PHOTO_SIDE 1280
+#define CAL_TG_TRANSFERS 32
 
 struct TdJson;
 
@@ -39,6 +43,14 @@ extern void td_json_client_send(struct TdJson *client, const char_t *request);
 extern const char_t *td_json_client_execute(struct TdJson *client, const char_t *request);
 
 #endif
+
+typedef struct _transfer_t
+{
+    uint32_t file;
+    uint32_t percent;
+    char_t jid[64];
+    char_t id[32];
+} Transfer;
 
 struct _telegram_backend_t
 {
@@ -70,8 +82,33 @@ struct _telegram_backend_t
     bool_t connected;
     bool_t ready_sent;
     bool_t parameters_sent;
+    Transfer transfers[CAL_TG_TRANSFERS];
+    uint32_t next_transfer;
 #endif
 };
+
+static void i_clear_queues(TelegramBackend *backend)
+{
+    bmutex_lock(backend->mutex);
+    while (backend->event_head != backend->event_tail)
+    {
+        cal_text_free(&backend->events[backend->event_head].body);
+        cal_text_free(&backend->events[backend->event_head].marks);
+        cal_text_free(&backend->events[backend->event_head].remote);
+        backend->event_head = (backend->event_head + 1) % CAL_TG_MAX_EVENTS;
+    }
+    while (backend->out_head != backend->out_tail)
+    {
+        cal_text_free(&backend->outgoing[backend->out_head].body);
+        cal_text_free(&backend->outgoing[backend->out_head].path);
+        backend->out_head = (backend->out_head + 1) % CAL_TG_MAX_OUT;
+    }
+    backend->event_head = 0;
+    backend->event_tail = 0;
+    backend->out_head = 0;
+    backend->out_tail = 0;
+    bmutex_unlock(backend->mutex);
+}
 
 static bool_t i_push_event(TelegramBackend *backend, const CalTelegramEvent *event)
 {
@@ -410,7 +447,7 @@ static void i_json_escape(char_t *dst, const uint32_t size, const char_t *src)
             dst[n++] = '\\';
             dst[n++] = 't';
         }
-        else
+        else if ((unsigned char)*p >= 0x20)
         {
             dst[n++] = *p;
         }
@@ -884,37 +921,696 @@ static void i_process_chat(TelegramBackend *backend, struct TdJson *client, cons
     i_process_photo(backend, client, id, chat);
 }
 
-static void i_process_message(TelegramBackend *backend, const char_t *json)
+static const char_t *i_json_space(const char_t *p)
 {
-    const char_t *message;
-    const char_t *content;
-    const char_t *text_object;
-    char_t chat_id[128];
-    char_t text[256];
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p += 1;
+    return p;
+}
+
+static const char_t *i_json_skip(const char_t *p)
+{
+    uint32_t depth = 0;
+
+    p = i_json_space(p);
+    while (*p != '\0')
+    {
+        if (*p == '"')
+        {
+            p += 1;
+            while (*p != '\0' && *p != '"')
+            {
+                if (*p == '\\' && p[1] != '\0')
+                    p += 1;
+                p += 1;
+            }
+            if (*p == '"')
+                p += 1;
+            if (depth == 0)
+                return p;
+        }
+        else if (*p == '{' || *p == '[')
+        {
+            depth += 1;
+            p += 1;
+        }
+        else if (*p == '}' || *p == ']')
+        {
+            if (depth == 0)
+                return p;
+            depth -= 1;
+            p += 1;
+            if (depth == 0)
+                return p;
+        }
+        else if (*p == ',' && depth == 0)
+        {
+            return p;
+        }
+        else
+        {
+            p += 1;
+        }
+    }
+    return p;
+}
+
+static const char_t *i_json_member(const char_t *object, const char_t *key, const char_t **value)
+{
+    const size_t length = strlen(key);
+    const char_t *p;
+
+    if (object == NULL || *object != '{')
+        return NULL;
+    p = i_json_space(object + 1);
+    while (*p == '"')
+    {
+        const char_t *name = p;
+        const char_t *end = i_json_skip(p);
+
+        p = i_json_space(end);
+        if (*p != ':')
+            return NULL;
+        p = i_json_space(p + 1);
+        if ((size_t)(end - name) == length + 2 && strncmp(name + 1, key, length) == 0)
+        {
+            *value = p;
+            return name;
+        }
+        p = i_json_space(i_json_skip(p));
+        if (*p != ',')
+            return NULL;
+        p = i_json_space(p + 1);
+    }
+    return NULL;
+}
+
+static const char_t *i_member_object(const char_t *object, const char_t *key)
+{
+    const char_t *value = NULL;
+
+    if (i_json_member(object, key, &value) == NULL || *value != '{')
+        return NULL;
+    return value;
+}
+
+static bool_t i_member_string(const char_t *object, const char_t *key, char_t *out,
+                              const uint32_t size)
+{
+    const char_t *value = NULL;
+    const char_t *name = i_json_member(object, key, &value);
+
+    out[0] = '\0';
+    if (name == NULL || (*value != '"' && *value != '-' && (*value < '0' || *value > '9')))
+        return FALSE;
+    return i_json_string(name, key, out, size) == TRUE && out[0] != '\0' ? TRUE : FALSE;
+}
+
+static bool_t i_member_bool(const char_t *object, const char_t *key)
+{
+    const char_t *value = NULL;
+
+    if (i_json_member(object, key, &value) == NULL)
+        return FALSE;
+    return strncmp(value, "true", 4) == 0 ? TRUE : FALSE;
+}
+
+static char_t *i_member_text(const char_t *object, const char_t *key)
+{
+    const char_t *value = NULL;
+    const char_t *name = i_json_member(object, key, &value);
+    size_t size;
+    char_t *text;
+
+    if (name != NULL && *value == '{')
+    {
+        object = value;
+        key = "text";
+        name = i_json_member(object, key, &value);
+    }
+    if (name == NULL || *value != '"')
+        return NULL;
+    size = (size_t)(i_json_skip(value) - value) + 1;
+    text = (char_t *)malloc(size);
+    if (text == NULL)
+        return NULL;
+    if (i_json_string(name, key, text, (uint32_t)size) == FALSE || text[0] == '\0')
+        cal_text_free(&text);
+    return text;
+}
+
+static char_t *i_media_text(const char_t *content, const char_t *label, const char_t *detail)
+{
+    char_t *caption = i_member_text(content, "caption");
+    char_t *text = cal_text_format("%s%s%s%s%s", label, detail[0] != '\0' ? " " : "", detail,
+                                   caption != NULL ? ": " : "", caption != NULL ? caption : "");
+
+    cal_text_free(&caption);
+    return text;
+}
+
+static void i_duration(const char_t *object, char_t *out, const uint32_t size)
+{
+    char_t text[32];
+    int seconds;
+
+    out[0] = '\0';
+    if (i_member_string(object, "duration", text, sizeof(text)) == FALSE)
+        return;
+    seconds = atoi(text);
+    if (seconds > 0)
+        bstd_sprintf(out, size, "(%d:%02d)", seconds / 60, seconds % 60);
+}
+
+static bool_t i_is_service(const char_t *type)
+{
+    static const char_t *names[] = {"messageChat", "messagePinMessage", "messageBasicGroup",
+                                    "messageSupergroup", "messageForum", "messageVideoChat",
+                                    "messageInviteVideoChat", "messageContactRegistered",
+                                    "messageCustomServiceAction", "messageScreenshotTaken"};
+    uint32_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i += 1)
+    {
+        if (strncmp(type, names[i], strlen(names[i])) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static char_t *i_content_text(const char_t *content)
+{
+    char_t type[80];
+    char_t detail[256];
+    char_t other[256];
+    const char_t *object;
+
+    detail[0] = '\0';
+    if (i_member_string(content, "@type", type, sizeof(type)) == FALSE || i_is_service(type) == TRUE)
+        return NULL;
+    if (strcmp(type, "messageText") == 0)
+        return i_member_text(content, "text");
+    if (strcmp(type, "messageAnimatedEmoji") == 0)
+        return i_member_text(content, "emoji");
+    if (strcmp(type, "messagePhoto") == 0)
+        return i_media_text(content, PHIRAP_PHOTO_LABEL, "");
+    if (strcmp(type, "messageAnimation") == 0)
+        return i_media_text(content, "🎬 Animation", "");
+    if (strcmp(type, "messageVideo") == 0)
+    {
+        i_duration(i_member_object(content, "video"), detail, sizeof(detail));
+        return i_media_text(content, "🎬 Video", detail);
+    }
+    if (strcmp(type, "messageVideoNote") == 0)
+    {
+        i_duration(i_member_object(content, "video_note"), detail, sizeof(detail));
+        return i_media_text(content, "🎬 Video message", detail);
+    }
+    if (strcmp(type, "messageVoiceNote") == 0)
+    {
+        i_duration(i_member_object(content, "voice_note"), detail, sizeof(detail));
+        return i_media_text(content, "🎤 Voice message", detail);
+    }
+    if (strcmp(type, "messageAudio") == 0)
+    {
+        object = i_member_object(content, "audio");
+        if (i_member_string(object, "title", detail, sizeof(detail)) == FALSE)
+            i_member_string(object, "file_name", detail, sizeof(detail));
+        return i_media_text(content, "🎵 Music", detail);
+    }
+    if (strcmp(type, "messageDocument") == 0)
+    {
+        i_member_string(i_member_object(content, "document"), "file_name", detail, sizeof(detail));
+        return i_media_text(content, "📄 File", detail);
+    }
+    if (strcmp(type, "messageSticker") == 0)
+    {
+        i_member_string(i_member_object(content, "sticker"), "emoji", detail, sizeof(detail));
+        return i_media_text(content, "Sticker", detail);
+    }
+    if (strcmp(type, "messageDice") == 0)
+    {
+        i_member_string(content, "emoji", detail, sizeof(detail));
+        i_member_string(content, "value", other, sizeof(other));
+        return cal_text_format("%s %s", detail, other);
+    }
+    if (strcmp(type, "messageLocation") == 0)
+    {
+        object = i_member_object(content, "location");
+        i_member_string(object, "latitude", detail, sizeof(detail));
+        i_member_string(object, "longitude", other, sizeof(other));
+        return cal_text_format("📍 Location: %s, %s", detail, other);
+    }
+    if (strcmp(type, "messageVenue") == 0)
+    {
+        object = i_member_object(content, "venue");
+        i_member_string(object, "title", detail, sizeof(detail));
+        i_member_string(object, "address", other, sizeof(other));
+        return cal_text_format("📍 Place: %s, %s", detail, other);
+    }
+    if (strcmp(type, "messageContact") == 0)
+    {
+        object = i_member_object(content, "contact");
+        i_member_string(object, "first_name", detail, sizeof(detail));
+        i_member_string(object, "phone_number", other, sizeof(other));
+        return cal_text_format("👤 Contact: %s, %s", detail, other);
+    }
+    if (strcmp(type, "messagePoll") == 0)
+    {
+        char_t *question = i_member_text(i_member_object(content, "poll"), "question");
+        char_t *text = cal_text_format("📊 Poll: %s", question != NULL ? question : "");
+
+        cal_text_free(&question);
+        return text;
+    }
+    if (strcmp(type, "messageCall") == 0)
+    {
+        i_duration(content, detail, sizeof(detail));
+        return cal_text_format("📞 %s %s", detail[0] != '\0' ? "Call" : "Missed call", detail);
+    }
+    return cal_text_copy("📎 Phirap cannot show this message yet. Open it in Telegram.");
+}
+
+static uint32_t i_utf16_bytes(const char_t *text, const uint32_t units)
+{
+    uint32_t count = 0;
+    uint32_t i = 0;
+
+    while (text[i] != '\0' && count < units)
+    {
+        count += (unsigned char)text[i] >= 0xF0 ? 2 : 1;
+        i += 1;
+        while (((unsigned char)text[i] & 0xC0) == 0x80)
+            i += 1;
+    }
+    return i;
+}
+
+static void i_add_mark(char_t **marks, const char_t kind, const uint32_t start,
+                       const uint32_t length, const char_t *url)
+{
+    char_t *longer = cal_text_format("%s%c %u %u %s\n", *marks != NULL ? *marks : "", kind,
+                                     (unsigned)start, (unsigned)length, url);
+
+    if (longer == NULL)
+        return;
+    cal_text_free(marks);
+    *marks = longer;
+}
+
+static char_t *i_content_marks(const char_t *content, const char_t *body)
+{
+    const char_t *object = i_member_object(content, "text");
+    const char_t *p = NULL;
+    char_t *text;
+    char_t *marks = NULL;
+    uint32_t base;
+    uint32_t count = 0;
+
+    if (object == NULL)
+        object = i_member_object(content, "caption");
+    if (object == NULL || i_json_member(object, "entities", &p) == NULL || *p != '[')
+        return NULL;
+    text = i_member_text(object, "text");
+    if (text == NULL)
+        return NULL;
+    if (strlen(text) > strlen(body))
+    {
+        cal_text_free(&text);
+        return NULL;
+    }
+    base = (uint32_t)(strlen(body) - strlen(text));
+
+    p = i_json_space(p + 1);
+    while (*p == '{' && count < 64)
+    {
+        const char_t *type = i_member_object(p, "type");
+        char_t name[64];
+        char_t number[32];
+        uint32_t start;
+        uint32_t length;
+
+        i_member_string(p, "offset", number, sizeof(number));
+        start = (uint32_t)strtoul(number, NULL, 10);
+        i_member_string(p, "length", number, sizeof(number));
+        length = i_utf16_bytes(text, start + (uint32_t)strtoul(number, NULL, 10));
+        start = i_utf16_bytes(text, start);
+        length -= start;
+        i_member_string(type, "@type", name, sizeof(name));
+        if (strcmp(name, "textEntityTypeBold") == 0)
+        {
+            i_add_mark(&marks, 'b', base + start, length, "");
+        }
+        else if (strcmp(name, "textEntityTypeItalic") == 0)
+        {
+            i_add_mark(&marks, 'i', base + start, length, "");
+        }
+        else if (strcmp(name, "textEntityTypeUrl") == 0 || strcmp(name, "textEntityTypeTextUrl") == 0)
+        {
+            char_t *url = i_member_text(type, "url");
+
+            if (url == NULL)
+            {
+                url = cal_text_copy(text + start);
+                if (url != NULL)
+                    url[length] = '\0';
+            }
+            if (url != NULL && strpbrk(url, "\r\n") == NULL)
+                i_add_mark(&marks, 'a', base + start, length, url);
+            cal_text_free(&url);
+        }
+        count += 1;
+        p = i_json_space(i_json_skip(p));
+        if (*p != ',')
+            break;
+        p = i_json_space(p + 1);
+    }
+    cal_text_free(&text);
+    return marks;
+}
+
+static void i_image_event(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                          const char_t *file)
+{
+    const char_t *local = i_member_object(file, "local");
     CalTelegramEvent event;
 
-    message = strstr(json, "\"message\"");
-    if (message == NULL)
+    if (i_member_bool(local, "is_downloading_completed") == FALSE)
         return;
-    if (i_json_bool(message, "is_outgoing") == TRUE)
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_IMAGE;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", chat_id);
+    bstd_sprintf(event.id, sizeof(event.id), "%s", id);
+    event.body = i_member_text(local, "path");
+    if (event.body != NULL && i_push_event(backend, &event) == FALSE)
+        cal_text_free(&event.body);
+}
+
+static void i_process_image(TelegramBackend *backend, const char_t *json)
+{
+    char_t extra[128];
+    char_t *id;
+
+    json = i_json_space(json);
+    if (i_member_string(json, "@extra", extra, sizeof(extra)) == FALSE
+        || strncmp(extra, "image:", 6) != 0)
         return;
-    if (i_json_string(message, "chat_id", chat_id, sizeof(chat_id)) == FALSE
-        || chat_id[0] == '\0')
+    id = strrchr(extra, ':');
+    if (id < extra + 6)
         return;
-    content = strstr(message, "\"content\"");
-    if (content == NULL || i_has(content, "messageText") == FALSE)
+    *id = '\0';
+    i_image_event(backend, extra + 6, id + 1, json);
+}
+
+static uint32_t i_member_number(const char_t *object, const char_t *key)
+{
+    char_t text[32];
+
+    if (i_member_string(object, key, text, sizeof(text)) == FALSE)
+        return 0;
+    return (uint32_t)strtoul(text, NULL, 10);
+}
+
+static uint64_t i_member_size(const char_t *object, const char_t *key)
+{
+    char_t text[32];
+
+    if (i_member_string(object, key, text, sizeof(text)) == FALSE || text[0] == '-')
+        return 0;
+    return (uint64_t)strtoull(text, NULL, 10);
+}
+
+static const char_t *i_content_file(const char_t *content)
+{
+    static const char_t *kinds[][3] = {{"messageVideo", "video", "video"},
+                                       {"messageAnimation", "animation", "animation"},
+                                       {"messageVideoNote", "video_note", "video"},
+                                       {"messageVoiceNote", "voice_note", "voice"},
+                                       {"messageAudio", "audio", "audio"},
+                                       {"messageDocument", "document", "document"}};
+    char_t type[80];
+    uint32_t i;
+
+    if (i_member_string(content, "@type", type, sizeof(type)) == FALSE
+        || i_member_bool(content, "is_secret") == TRUE)
+        return NULL;
+    for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i += 1)
+    {
+        if (strcmp(type, kinds[i][0]) == 0)
+            return i_member_object(i_member_object(content, kinds[i][1]), kinds[i][2]);
+    }
+    return NULL;
+}
+
+static bool_t i_extra(const char_t *json, const char_t *kind, char_t *jid, const uint32_t jid_size,
+                      char_t *id, const uint32_t id_size)
+{
+    const size_t length = strlen(kind);
+    char_t extra[128];
+    char_t *last;
+
+    if (i_member_string(json, "@extra", extra, sizeof(extra)) == FALSE
+        || strncmp(extra, kind, length) != 0)
+        return FALSE;
+    last = strrchr(extra, ':');
+    if (last < extra + length)
+        return FALSE;
+    *last = '\0';
+    bstd_sprintf(jid, jid_size, "%s", extra + length);
+    bstd_sprintf(id, id_size, "%s", last + 1);
+    return TRUE;
+}
+
+static void i_file_event(TelegramBackend *backend, const cal_tg_event_type_t type,
+                         const char_t *jid, const char_t *id, const uint32_t percent,
+                         const char_t *local)
+{
+    CalTelegramEvent event;
+
+    memset(&event, 0, sizeof(event));
+    event.type = type;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", jid);
+    bstd_sprintf(event.id, sizeof(event.id), "%s", id);
+    event.width = percent;
+    if (local != NULL)
+        event.body = i_member_text(local, "path");
+    if (i_push_event(backend, &event) == FALSE)
+        cal_text_free(&event.body);
+}
+
+static void i_add_transfer(TelegramBackend *backend, const char_t *file, const char_t *jid,
+                           const char_t *id)
+{
+    Transfer *transfer = &backend->transfers[backend->next_transfer];
+
+    if (file == NULL || i_member_number(file, "id") == 0)
         return;
-    text_object = strstr(content, "\"text\"");
-    if (text_object == NULL
-        || i_json_string(text_object, "text", text, sizeof(text)) == FALSE
-        || text[0] == '\0')
+    backend->next_transfer = (backend->next_transfer + 1) % CAL_TG_TRANSFERS;
+    memset(transfer, 0, sizeof(*transfer));
+    transfer->file = i_member_number(file, "id");
+    bstd_sprintf(transfer->jid, sizeof(transfer->jid), "%s", jid);
+    bstd_sprintf(transfer->id, sizeof(transfer->id), "%s", id);
+}
+
+static Transfer *i_find_transfer(TelegramBackend *backend, const uint32_t file)
+{
+    uint32_t i;
+
+    for (i = 0; file != 0 && i < CAL_TG_TRANSFERS; i += 1)
+    {
+        if (backend->transfers[i].file == file)
+            return &backend->transfers[i];
+    }
+    return NULL;
+}
+
+static void i_process_progress(TelegramBackend *backend, const char_t *json)
+{
+    const char_t *file = i_member_object(i_json_space(json), "file");
+    const char_t *remote = i_member_object(file, "remote");
+    Transfer *transfer = i_find_transfer(backend, i_member_number(file, "id"));
+    uint64_t size;
+    uint64_t done;
+    uint32_t percent;
+
+    if (transfer == NULL)
+        return;
+    if (strncmp(transfer->id, "own-", 4) == 0)
+    {
+        if (i_member_bool(remote, "is_uploading_completed") == TRUE)
+        {
+            i_file_event(backend, ekCAL_TG_EVENT_PROGRESS, transfer->jid, transfer->id, 0, NULL);
+            transfer->file = 0;
+            return;
+        }
+        done = i_member_size(remote, "uploaded_size");
+    }
+    else
+    {
+        done = i_member_size(i_member_object(file, "local"), "downloaded_size");
+    }
+    size = i_member_size(file, "size");
+    if (size == 0)
+        size = i_member_size(file, "expected_size");
+    if (size == 0)
+        return;
+    percent = done >= size ? 100 : (uint32_t)(done * 100 / size);
+    if (percent < transfer->percent + 3 || percent == 0)
+        return;
+    transfer->percent = percent;
+    i_file_event(backend, ekCAL_TG_EVENT_PROGRESS, transfer->jid, transfer->id, percent, NULL);
+}
+
+static void i_process_sent(TelegramBackend *backend, const char_t *json)
+{
+    char_t jid[64];
+    char_t id[32];
+
+    json = i_json_space(json);
+    if (i_extra(json, "send:", jid, sizeof(jid), id, sizeof(id)) == TRUE && id[0] == 'o')
+        i_add_transfer(backend, i_content_file(i_member_object(json, "content")), jid, id);
+}
+
+static void i_process_fetch(TelegramBackend *backend, struct TdJson *client, const char_t *json)
+{
+    char_t request[320];
+    char_t file_id[32];
+    char_t jid[64];
+    char_t id[32];
+
+    json = i_json_space(json);
+    if (i_extra(json, "file:", jid, sizeof(jid), id, sizeof(id)) == TRUE)
+    {
+        const char_t *local = i_member_object(json, "local");
+        Transfer *transfer = i_find_transfer(backend, i_member_number(json, "id"));
+
+        if (transfer != NULL)
+            transfer->file = 0;
+        if (i_member_bool(local, "is_downloading_completed") == TRUE)
+            i_file_event(backend, ekCAL_TG_EVENT_FILE, jid, id, 0, local);
+        else
+            i_file_event(backend, ekCAL_TG_EVENT_FAILED, jid, id, 0, NULL);
+        return;
+    }
+    if (i_extra(json, "fetch:", jid, sizeof(jid), id, sizeof(id)) == FALSE
+        || i_member_string(json, "id", file_id, sizeof(file_id)) == FALSE)
+        return;
+    i_add_transfer(backend, json, jid, id);
+    bstd_sprintf(request, sizeof(request),
+                 "{\"@type\":\"downloadFile\",\"file_id\":%s,\"priority\":8,"
+                 "\"offset\":0,\"limit\":0,\"synchronous\":true,\"@extra\":\"file:%s:%s\"}",
+                 file_id, jid, id);
+    td_json_client_send(client, request);
+}
+
+static const char_t *i_photo_size(const char_t *content, uint32_t *width, uint32_t *height)
+{
+    const char_t *photo = i_member_object(content, "photo");
+    const char_t *best = NULL;
+    const char_t *p = NULL;
+
+    *width = 0;
+    *height = 0;
+    if (photo == NULL || i_member_bool(content, "is_secret") == TRUE
+        || i_json_member(photo, "sizes", &p) == NULL || *p != '[')
+        return NULL;
+    p = i_json_space(p + 1);
+    while (*p == '{')
+    {
+        uint32_t w = i_member_number(p, "width");
+        uint32_t h = i_member_number(p, "height");
+
+        if (w > *width && w <= CAL_TG_PHOTO_SIDE && h <= CAL_TG_PHOTO_SIDE)
+        {
+            best = i_member_object(p, "photo");
+            *width = w;
+            *height = h;
+        }
+        p = i_json_space(i_json_skip(p));
+        if (*p != ',')
+            break;
+        p = i_json_space(p + 1);
+    }
+    return best;
+}
+
+static void i_process_message(TelegramBackend *backend, struct TdJson *client, const char_t *json)
+{
+    const char_t *message = i_member_object(i_json_space(json), "message");
+    const char_t *content = i_member_object(message, "content");
+    const char_t *file;
+    char_t chat_id[64];
+    char_t id[32];
+    char_t file_id[32];
+    CalTelegramEvent event;
+
+    if (message == NULL || i_member_bool(message, "is_outgoing") == TRUE)
+        return;
+    if (i_member_string(message, "chat_id", chat_id, sizeof(chat_id)) == FALSE)
         return;
 
     memset(&event, 0, sizeof(event));
     event.type = ekCAL_TG_EVENT_MESSAGE;
     bstd_sprintf(event.jid, sizeof(event.jid), "%s", chat_id);
-    bstd_sprintf(event.text, sizeof(event.text), "%s", text);
-    i_push_event(backend, &event);
+    i_member_string(message, "id", id, sizeof(id));
+    bstd_sprintf(event.id, sizeof(event.id), "%s", id);
+    event.body = i_content_text(content);
+    if (event.body == NULL)
+        return;
+    event.marks = i_content_marks(content, event.body);
+    file = strncmp(event.body, PHIRAP_PHOTO_LABEL, strlen(PHIRAP_PHOTO_LABEL)) == 0
+               ? i_photo_size(content, &event.width, &event.height) : NULL;
+    if (i_content_file(content) != NULL)
+    {
+        event.remote = i_member_text(i_member_object(i_content_file(content), "remote"), "id");
+        event.size = i_member_size(i_content_file(content), "size");
+    }
+    if (i_push_event(backend, &event) == FALSE)
+    {
+        cal_text_free(&event.body);
+        cal_text_free(&event.marks);
+        cal_text_free(&event.remote);
+        return;
+    }
+    if (file == NULL)
+        return;
+    if (i_member_bool(i_member_object(file, "local"), "is_downloading_completed") == TRUE)
+    {
+        i_image_event(backend, chat_id, id, file);
+    }
+    else if (i_member_string(file, "id", file_id, sizeof(file_id)) == TRUE)
+    {
+        char_t request[320];
+
+        bstd_sprintf(request, sizeof(request),
+                     "{\"@type\":\"downloadFile\",\"file_id\":%s,\"priority\":16,"
+                     "\"offset\":0,\"limit\":0,\"synchronous\":true,\"@extra\":\"image:%s:%s\"}",
+                     file_id, chat_id, id);
+        td_json_client_send(client, request);
+    }
+}
+
+static void i_process_failed(TelegramBackend *backend, const char_t *json)
+{
+    const char_t *message;
+    const Transfer *transfer;
+    char_t jid[64];
+    char_t id[32];
+
+    json = i_json_space(json);
+    if (i_extra(json, "send:", jid, sizeof(jid), id, sizeof(id)) == TRUE
+        || i_extra(json, "file:", jid, sizeof(jid), id, sizeof(id)) == TRUE
+        || i_extra(json, "fetch:", jid, sizeof(jid), id, sizeof(id)) == TRUE)
+    {
+        i_file_event(backend, ekCAL_TG_EVENT_FAILED, jid, id, 0, NULL);
+        return;
+    }
+    message = i_member_object(json, "message");
+    if (i_member_string(message, "chat_id", jid, sizeof(jid)) == FALSE)
+        return;
+    transfer = i_find_transfer(backend, i_member_number(
+                                            i_content_file(i_member_object(message, "content")), "id"));
+    i_file_event(backend, ekCAL_TG_EVENT_FAILED, jid, transfer != NULL ? transfer->id : "-", 0, NULL);
 }
 
 static void i_request_chats(struct TdJson *client, const char_t *json)
@@ -1165,28 +1861,157 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
     else if (strcmp(type, "updateChatPhoto") == 0)
         i_process_photo_update(backend, client, json);
     else if (strcmp(type, "file") == 0)
+    {
         i_process_file(backend, json);
+        i_process_image(backend, json);
+        i_process_fetch(backend, client, json);
+    }
     else if (strcmp(type, "chats") == 0)
         i_request_chats(client, json);
     else if (strcmp(type, "updateNewMessage") == 0)
-        i_process_message(backend, json);
+        i_process_message(backend, client, json);
+    else if (strcmp(type, "updateFile") == 0)
+        i_process_progress(backend, json);
+    else if (strcmp(type, "message") == 0)
+        i_process_sent(backend, json);
+    else if (strcmp(type, "updateMessageSendFailed") == 0 || strcmp(type, "error") == 0)
+        i_process_failed(backend, json);
+}
+
+static size_t i_message_piece(const char_t *text)
+{
+    size_t gap = 0;
+    size_t i = 0;
+    uint32_t count = 0;
+
+    while (text[i] != '\0')
+    {
+        unsigned char c = (unsigned char)text[i];
+        uint32_t units = c >= 0xF0 ? 2 : ((c & 0xC0) == 0x80 ? 0 : 1);
+
+        if (count + units > CAL_TG_MESSAGE_UNITS)
+            return gap > i / 2 ? gap : i;
+        count += units;
+        i += 1;
+        if (c == '\n' || c == ' ')
+            gap = i;
+    }
+    return i;
 }
 
 static void i_send_message(struct TdJson *client, const CalTelegramOut *item)
 {
+    const char_t *text = item->body;
     char_t chat_id[256];
-    char_t text[2048];
-    char_t request[2560];
 
     i_json_escape(chat_id, sizeof(chat_id), item->jid);
-    i_json_escape(text, sizeof(text), item->text);
-    bstd_sprintf(request, sizeof(request),
-                 "{\"@type\":\"sendMessage\",\"chat_id\":\"%s\","
-                 "\"input_message_content\":{\"@type\":\"inputMessageText\","
-                 "\"text\":{\"@type\":\"formattedText\",\"text\":\"%s\"},"
-                 "\"disable_web_page_preview\":false}}",
-                 chat_id, text);
-    td_json_client_send(client, request);
+    while (text != NULL && text[0] != '\0')
+    {
+        size_t length = i_message_piece(text);
+        size_t size = length * 2 + 16;
+        char_t *piece = cal_text_copy(text);
+        char_t *escaped = (char_t *)malloc(size);
+        char_t *request = NULL;
+
+        if (piece != NULL && escaped != NULL)
+        {
+            piece[length] = '\0';
+            i_json_escape(escaped, (uint32_t)size, piece);
+            request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:-\",\"chat_id\":\"%s\","
+                                      "\"input_message_content\":{\"@type\":\"inputMessageText\","
+                                      "\"text\":{\"@type\":\"formattedText\",\"text\":\"%s\"},"
+                                      "\"disable_web_page_preview\":false}}",
+                                      chat_id, chat_id, escaped);
+        }
+        if (request != NULL)
+            td_json_client_send(client, request);
+        cal_text_free(&request);
+        cal_text_free(&escaped);
+        cal_text_free(&piece);
+        text += length;
+    }
+}
+
+static char_t *i_escaped_copy(const char_t *text)
+{
+    size_t size = strlen(text) * 2 + 16;
+    char_t *escaped = (char_t *)malloc(size);
+
+    if (escaped != NULL)
+        i_json_escape(escaped, (uint32_t)size, text);
+    return escaped;
+}
+
+static void i_send_photo(struct TdJson *client, const CalTelegramOut *item)
+{
+    char_t chat_id[256];
+    char_t *path = i_escaped_copy(item->path);
+    char_t *caption = i_escaped_copy(item->body);
+    char_t *request = NULL;
+
+    i_json_escape(chat_id, sizeof(chat_id), item->jid);
+    if (path != NULL && caption != NULL)
+        request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:-\",\"chat_id\":\"%s\","
+                                  "\"input_message_content\":{\"@type\":\"inputMessagePhoto\","
+                                  "\"photo\":{\"@type\":\"inputPhoto\","
+                                  "\"photo\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},"
+                                  "\"width\":%u,\"height\":%u},"
+                                  "\"caption\":{\"@type\":\"formattedText\",\"text\":\"%s\"}}}",
+                                  chat_id, chat_id, path, (unsigned)item->width, (unsigned)item->height,
+                                  caption);
+    if (request != NULL)
+        td_json_client_send(client, request);
+    cal_text_free(&request);
+    cal_text_free(&caption);
+    cal_text_free(&path);
+}
+
+static void i_send_file(struct TdJson *client, const CalTelegramOut *item)
+{
+    char_t chat_id[256];
+    char_t *path = i_escaped_copy(item->path);
+    char_t *caption = i_escaped_copy(item->body);
+    char_t *content = NULL;
+    char_t *request = NULL;
+
+    i_json_escape(chat_id, sizeof(chat_id), item->jid);
+    if (path != NULL && item->video == TRUE)
+        content = cal_text_format("\"@type\":\"inputMessageVideo\",\"video\":{\"@type\":\"inputVideo\","
+                                  "\"video\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},"
+                                  "\"duration\":%u,\"width\":%u,\"height\":%u,"
+                                  "\"supports_streaming\":true}",
+                                  path, (unsigned)item->seconds, (unsigned)item->width,
+                                  (unsigned)item->height);
+    else if (path != NULL)
+        content = cal_text_format("\"@type\":\"inputMessageDocument\","
+                                  "\"document\":{\"@type\":\"inputDocument\","
+                                  "\"document\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"}}",
+                                  path);
+    if (content != NULL && caption != NULL)
+        request = cal_text_format("{\"@type\":\"sendMessage\",\"@extra\":\"send:%s:%s\","
+                                  "\"chat_id\":\"%s\",\"input_message_content\":{%s,"
+                                  "\"caption\":{\"@type\":\"formattedText\",\"text\":\"%s\"}}}",
+                                  chat_id, item->id, chat_id, content, caption);
+    if (request != NULL)
+        td_json_client_send(client, request);
+    cal_text_free(&request);
+    cal_text_free(&content);
+    cal_text_free(&caption);
+    cal_text_free(&path);
+}
+
+static void i_send_fetch(struct TdJson *client, const CalTelegramOut *item)
+{
+    char_t *remote = i_escaped_copy(item->path);
+    char_t *request = NULL;
+
+    if (remote != NULL)
+        request = cal_text_format("{\"@type\":\"getRemoteFile\",\"remote_file_id\":\"%s\","
+                                  "\"@extra\":\"fetch:%s:%s\"}", remote, item->jid, item->id);
+    if (request != NULL)
+        td_json_client_send(client, request);
+    cal_text_free(&request);
+    cal_text_free(&remote);
 }
 
 static void i_send_chat(struct TdJson *client, const CalTelegramOut *item)
@@ -1210,6 +2035,14 @@ static void i_process_outgoing(TelegramBackend *backend, struct TdJson *client)
             i_send_message(client, &item);
         else if (item.type == ekCAL_TG_OUT_CHAT)
             i_send_chat(client, &item);
+        else if (item.type == ekCAL_TG_OUT_PHOTO)
+            i_send_photo(client, &item);
+        else if (item.type == ekCAL_TG_OUT_FILE)
+            i_send_file(client, &item);
+        else if (item.type == ekCAL_TG_OUT_FETCH)
+            i_send_fetch(client, &item);
+        cal_text_free(&item.body);
+        cal_text_free(&item.path);
     }
 }
 
@@ -1293,6 +2126,7 @@ void cal_telegram_destroy(TelegramBackend **backend)
 #if PHIRAP_HAVE_TELEGRAM
     i_stop_thread(*backend);
 #endif
+    i_clear_queues(*backend);
     bmutex_close(&(*backend)->mutex);
     heap_delete(backend, TelegramBackend);
 }
@@ -1334,11 +2168,8 @@ bool_t cal_telegram_connect(TelegramBackend *backend, const char_t *identity,
     backend->phone_sent = FALSE;
     backend->secret_ready = FALSE;
     backend->running = TRUE;
-    backend->event_head = 0;
-    backend->event_tail = 0;
-    backend->out_head = 0;
-    backend->out_tail = 0;
     bmutex_unlock(backend->mutex);
+    i_clear_queues(backend);
 
     backend->thread = bthread_create(i_thread_main, backend, TelegramBackend);
     if (backend->thread == NULL)
@@ -1442,8 +2273,83 @@ bool_t cal_telegram_send(TelegramBackend *backend, const char_t *chat_id, const 
     memset(&item, 0, sizeof(item));
     item.type = ekCAL_TG_OUT_MESSAGE;
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
-    bstd_sprintf(item.text, sizeof(item.text), "%s", text);
-    return i_push_out(backend, &item);
+    item.body = cal_text_copy(text);
+    if (item.body == NULL)
+        return FALSE;
+    if (i_push_out(backend, &item) == TRUE)
+        return TRUE;
+    cal_text_free(&item.body);
+    return FALSE;
+}
+
+bool_t cal_telegram_send_photo(TelegramBackend *backend, const char_t *chat_id, const char_t *path,
+                               const uint32_t width, const uint32_t height, const char_t *caption)
+{
+    CalTelegramOut item;
+
+    if (backend == NULL || chat_id == NULL || chat_id[0] == '\0' || path == NULL || path[0] == '\0')
+        return FALSE;
+    if (cal_telegram_available() == FALSE || cal_telegram_is_connected(backend) == FALSE)
+        return FALSE;
+
+    memset(&item, 0, sizeof(item));
+    item.type = ekCAL_TG_OUT_PHOTO;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    item.body = cal_text_copy(caption != NULL ? caption : "");
+    item.path = cal_text_copy(path);
+    item.width = width;
+    item.height = height;
+    if (item.body != NULL && item.path != NULL && i_push_out(backend, &item) == TRUE)
+        return TRUE;
+    cal_text_free(&item.body);
+    cal_text_free(&item.path);
+    return FALSE;
+}
+
+bool_t cal_telegram_send_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                              const CalFile *file)
+{
+    CalTelegramOut item;
+
+    if (backend == NULL || cal_telegram_available() == FALSE
+        || cal_telegram_is_connected(backend) == FALSE)
+        return FALSE;
+
+    memset(&item, 0, sizeof(item));
+    item.type = ekCAL_TG_OUT_FILE;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    bstd_sprintf(item.id, sizeof(item.id), "%s", id);
+    item.body = cal_text_copy(file->caption);
+    item.path = cal_text_copy(file->path);
+    item.video = file->video;
+    item.seconds = file->seconds;
+    item.width = file->width;
+    item.height = file->height;
+    if (item.body != NULL && item.path != NULL && i_push_out(backend, &item) == TRUE)
+        return TRUE;
+    cal_text_free(&item.body);
+    cal_text_free(&item.path);
+    return FALSE;
+}
+
+bool_t cal_telegram_fetch_file(TelegramBackend *backend, const char_t *chat_id, const char_t *id,
+                               const char_t *remote)
+{
+    CalTelegramOut item;
+
+    if (backend == NULL || cal_telegram_available() == FALSE
+        || cal_telegram_is_connected(backend) == FALSE)
+        return FALSE;
+
+    memset(&item, 0, sizeof(item));
+    item.type = ekCAL_TG_OUT_FETCH;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", chat_id);
+    bstd_sprintf(item.id, sizeof(item.id), "%s", id);
+    item.path = cal_text_copy(remote);
+    if (item.path != NULL && i_push_out(backend, &item) == TRUE)
+        return TRUE;
+    cal_text_free(&item.path);
+    return FALSE;
 }
 
 bool_t cal_telegram_set_status(TelegramBackend *backend, const cal_status_t status,
