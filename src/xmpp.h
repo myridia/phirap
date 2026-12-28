@@ -7,7 +7,8 @@
 #define PHIRAP_HAVE_XMPP 0
 #endif
 
-#define CAL_XMPP_MAX_EVENTS 64
+#define CAL_XMPP_MAX_EVENTS 256
+#define CAL_XMPP_MAX_PHOTOS 64
 #define CAL_XMPP_MAX_OUT 64
 
 typedef struct _xmpp_backend_t XmppBackend;
@@ -17,7 +18,8 @@ typedef enum _cal_xmpp_event_type_t
     ekCAL_XMPP_EVENT_CONTACT = 0,
     ekCAL_XMPP_EVENT_PRESENCE,
     ekCAL_XMPP_EVENT_MESSAGE,
-    ekCAL_XMPP_EVENT_CONNECTION
+    ekCAL_XMPP_EVENT_CONNECTION,
+    ekCAL_XMPP_EVENT_PHOTO
 } cal_xmpp_event_type_t;
 
 typedef enum _cal_xmpp_out_type_t
@@ -26,6 +28,12 @@ typedef enum _cal_xmpp_out_type_t
     ekCAL_XMPP_OUT_PRESENCE,
     ekCAL_XMPP_OUT_ADD
 } cal_xmpp_out_type_t;
+
+typedef struct _cal_xmpp_photo_t
+{
+    char_t jid[128];
+    char_t hash[64];
+} CalXmppPhoto;
 
 typedef struct _cal_xmpp_event_t
 {

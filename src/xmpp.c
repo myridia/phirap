@@ -5,6 +5,8 @@
 #include <osbs/osbsall.h>
 #include <sewer/bstd.h>
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if PHIRAP_HAVE_XMPP
@@ -29,6 +31,8 @@ struct _xmpp_backend_t
     Thread *thread;
     xmpp_ctx_t *ctx;
     xmpp_conn_t *conn;
+    CalXmppPhoto photos[CAL_XMPP_MAX_PHOTOS];
+    uint32_t photo_count;
     bool_t running;
     bool_t connected;
 #endif
@@ -378,6 +382,7 @@ static void i_conn_handler(xmpp_conn_t *conn, xmpp_conn_event_t event,
 
         bmutex_lock(backend->mutex);
         backend->connected = TRUE;
+        backend->photo_count = 0;
         status = backend->status;
         bstd_sprintf(status_text, sizeof(status_text), "%s", backend->status_text);
         bmutex_unlock(backend->mutex);
@@ -404,18 +409,162 @@ static void i_conn_handler(xmpp_conn_t *conn, xmpp_conn_event_t event,
     }
 }
 
+static void i_request_photo(xmpp_conn_t *conn, const char_t *jid)
+{
+    xmpp_ctx_t *ctx = xmpp_conn_get_context(conn);
+    xmpp_stanza_t *iq = xmpp_iq_new(ctx, "get", "phirap-photo");
+    xmpp_stanza_t *card;
+
+    if (iq == NULL)
+        return;
+    xmpp_stanza_set_to(iq, jid);
+    card = xmpp_stanza_new(ctx);
+    if (card != NULL)
+    {
+        xmpp_stanza_set_name(card, "vCard");
+        xmpp_stanza_set_ns(card, "vcard-temp");
+        xmpp_stanza_add_child(iq, card);
+        xmpp_stanza_release(card);
+        xmpp_send(conn, iq);
+    }
+    xmpp_stanza_release(iq);
+}
+
+static bool_t i_write_photo(const char_t *path, const unsigned char *data, const size_t size)
+{
+    char_t temp[300];
+    FILE *file;
+    bool_t written;
+
+    bstd_sprintf(temp, sizeof(temp), "%s.tmp", path);
+    file = fopen(temp, "wb");
+    if (file == NULL)
+        return FALSE;
+    written = fwrite(data, 1, size, file) == size ? TRUE : FALSE;
+    if (fclose(file) != 0)
+        written = FALSE;
+#if defined(_WIN32)
+    if (written == TRUE)
+        remove(path);
+#endif
+    if (written == FALSE || rename(temp, path) != 0)
+    {
+        remove(temp);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool_t i_save_photo(xmpp_ctx_t *ctx, xmpp_stanza_t *card, const char_t *path)
+{
+    xmpp_stanza_t *photo = xmpp_stanza_get_child_by_name(card, "PHOTO");
+    xmpp_stanza_t *binval = photo != NULL ? xmpp_stanza_get_child_by_name(photo, "BINVAL") : NULL;
+    char *text = binval != NULL ? xmpp_stanza_get_text(binval) : NULL;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    size_t length = 0;
+    size_t i;
+    bool_t saved = FALSE;
+
+    if (text == NULL)
+        return FALSE;
+    for (i = 0; text[i] != '\0'; i += 1)
+    {
+        if (text[i] != ' ' && text[i] != '\t' && text[i] != '\r' && text[i] != '\n')
+            text[length++] = text[i];
+    }
+    if (length > 0 && length <= 1400000)
+        xmpp_base64_decode_bin(ctx, text, length, &data, &size);
+    if (data != NULL)
+    {
+        if (size > 0)
+            saved = i_write_photo(path, data, size);
+        xmpp_free(ctx, data);
+    }
+    xmpp_free(ctx, text);
+    return saved;
+}
+
+static void i_photo_received(XmppBackend *backend, xmpp_ctx_t *ctx, xmpp_stanza_t *stanza,
+                             xmpp_stanza_t *card)
+{
+    const char_t *from = xmpp_stanza_get_from(stanza);
+    char_t *bare = from != NULL ? xmpp_jid_bare(ctx, from) : NULL;
+    char_t path[256];
+    CalXmppEvent event;
+
+    if (bare == NULL)
+        return;
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_XMPP_EVENT_PHOTO;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", bare);
+    if (cal_backend_photo_path(bare, path, sizeof(path)) == TRUE
+        && i_save_photo(ctx, card, path) == TRUE)
+        bstd_sprintf(event.text, sizeof(event.text), "%s", path);
+    i_push_event(backend, &event);
+    xmpp_free(ctx, bare);
+}
+
+static void i_photo_presence(XmppBackend *backend, xmpp_conn_t *conn, xmpp_stanza_t *stanza,
+                             const char_t *jid)
+{
+    xmpp_stanza_t *update = xmpp_stanza_get_child_by_ns(stanza, "vcard-temp:x:update");
+    xmpp_stanza_t *photo = update != NULL ? xmpp_stanza_get_child_by_name(update, "photo") : NULL;
+    const char_t *hash;
+    uint32_t i;
+
+    if (photo == NULL)
+        return;
+    hash = xmpp_stanza_get_text_ptr(photo);
+    if (hash == NULL)
+    {
+        xmpp_stanza_t *child = xmpp_stanza_get_children(photo);
+
+        hash = child != NULL ? xmpp_stanza_get_text_ptr(child) : NULL;
+    }
+    if (hash == NULL)
+        hash = "";
+    for (i = 0; i < backend->photo_count; i += 1)
+    {
+        if (strcmp(backend->photos[i].jid, jid) == 0)
+        {
+            if (strncmp(backend->photos[i].hash, hash, sizeof(backend->photos[i].hash) - 1) != 0)
+            {
+                bstd_sprintf(backend->photos[i].hash, sizeof(backend->photos[i].hash), "%s", hash);
+                i_request_photo(conn, jid);
+            }
+            return;
+        }
+    }
+    if (backend->photo_count < CAL_XMPP_MAX_PHOTOS)
+    {
+        CalXmppPhoto *entry = &backend->photos[backend->photo_count];
+
+        bstd_sprintf(entry->jid, sizeof(entry->jid), "%s", jid);
+        bstd_sprintf(entry->hash, sizeof(entry->hash), "%s", hash);
+        backend->photo_count += 1;
+    }
+}
+
 static int i_iq_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
     const char_t *type = xmpp_stanza_get_type(stanza);
     xmpp_stanza_t *query;
+    xmpp_stanza_t *card;
     xmpp_stanza_t *item;
     const char_t *xmlns;
 
-    unref(conn);
-
     if (type != NULL && strcmp(type, "error") == 0)
         return 1;
+
+    card = xmpp_stanza_get_child_by_name(stanza, "vCard");
+    if (card != NULL)
+    {
+        if (type != NULL && strcmp(type, "result") == 0)
+            i_photo_received(backend, xmpp_conn_get_context(conn), stanza, card);
+        return 1;
+    }
 
     query = xmpp_stanza_get_child_by_name(stanza, "query");
     if (query == NULL)
@@ -443,6 +592,8 @@ static int i_iq_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata
                      name != NULL && name[0] != '\0' ? name : jid);
         bstd_sprintf(event.jid, sizeof(event.jid), "%s", jid);
         i_push_event(backend, &event);
+        if (event.status != ekCAL_OFFLINE)
+            i_request_photo(conn, jid);
     }
 
     return 1;
@@ -551,6 +702,8 @@ static int i_presence_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *us
     status_text = status_child != NULL ? xmpp_stanza_get_text_ptr(status_child) : NULL;
     bstd_sprintf(event.text, sizeof(event.text), "%s", status_text != NULL ? status_text : "");
     i_push_event(backend, &event);
+    if (event.status != ekCAL_OFFLINE)
+        i_photo_presence(backend, conn, stanza, event.jid);
 
     if (own_bare != NULL)
         xmpp_free(ctx, own_bare);

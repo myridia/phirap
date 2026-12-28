@@ -11,14 +11,16 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(PHIRAP_TELEGRAM_APP_API_ID) && defined(PHIRAP_TELEGRAM_APP_API_HASH)
-#define PHIRAP_HAVE_BAKED_TELEGRAM_APP 1
-#endif
-
 #define CAL_MAX_CHATS PHIRAP_MAX_BUDDIES
 #define CAL_MAX_LOG_PANES (CAL_MAX_CHATS + 8)
 #define CAL_LOG_SIZE 16384
 #define CAL_LOG_HEIGHT 160
+#define CAL_TEXT_LARGER 2
+#define CAL_BUDDY_ROW_HEIGHT 44
+#define CAL_PHOTO_SIZE 36
+#define CAL_PHOTO_MAX_BYTES 1048576
+#define CAL_PHOTO_MAX_SIDE 4096
+#define CAL_NO_ROW UINT32_MAX
 
 typedef struct _chat_t Chat;
 typedef struct _account_t Account;
@@ -27,8 +29,12 @@ typedef struct _buddyform_t BuddyForm;
 typedef struct _about_t About;
 typedef struct _logpane_t LogPane;
 typedef struct _settingsform_t SettingsForm;
+typedef struct _protocolform_t ProtocolForm;
+typedef struct _telegramlogin_t TelegramLogin;
+typedef struct _telegramedit_t TelegramEdit;
 
 static void i_build_menu(App *app);
+static const char_t *i_protocol_name(const char_t *protocol);
 
 struct _chat_t
 {
@@ -46,7 +52,6 @@ struct _account_t
 {
     App *app;
     Window *window;
-    Button *bot_mode;
     const char_t *protocol;
     Edit *name;
     Edit *jid;
@@ -54,12 +59,7 @@ struct _account_t
     Edit *server;
     Edit *status;
     Button *auto_connect;
-    Label *identity_label;
-    Label *password_label;
-    Label *server_label;
     Label *result;
-    char_t api_id[32];
-    char_t api_hash[64];
     char_t original[64];
     bool_t is_new;
     bool_t accepted;
@@ -104,27 +104,193 @@ struct _settingsform_t
     App *app;
     Window *window;
     Button *show_log;
+    PopUp *text_size;
     Label *result;
 };
+
+struct _protocolform_t
+{
+    Window *window;
+    Button *telegram;
+    Button *xmpp;
+    const char_t *protocol;
+};
+
+struct _telegramlogin_t
+{
+    App *app;
+    Window *window;
+    Layout *layout;
+    Label *info;
+    Edit *phone;
+    Edit *code;
+    Edit *password;
+    Button *next;
+    CalLogin *login;
+    cal_login_state_t shown;
+    char_t identity[128];
+    char_t note[256];
+    bool_t started;
+    bool_t fixed;
+    bool_t accepted;
+};
+
+struct _telegramedit_t
+{
+    App *app;
+    Window *window;
+    Edit *name;
+    Button *auto_connect;
+    Label *result;
+    CalAccount account;
+    bool_t accepted;
+    bool_t login_again;
+};
+
+typedef struct _photo_t
+{
+    Image *image;
+    uint32_t version;
+} Photo;
 
 struct _app_t
 {
     Window *window;
-    TableView *table;
+    View *list;
+    Font *list_font;
+    Font *list_small;
+    uint32_t selected;
+    uint32_t hover;
+    Photo photos[PHIRAP_MAX_BUDDIES];
     Edit *filter;
     Label *status;
-    Button *message;
-    Button *add;
+    PopUp *status_popup;
+    MenuItem *offline_item;
+    MenuItem *show_log_item;
+    MenuItem *account_items[PHIRAP_MAX_ACCOUNTS];
     uint32_t *rows;
     uint32_t nrows;
     char_t search[128];
     bool_t show_offline;
     Backend *backend;
     Chat *chats[CAL_MAX_CHATS];
+    Chat *focus_chat;
+    TelegramLogin *login_form;
     LogPane panes[CAL_MAX_LOG_PANES];
     char_t log_text[CAL_LOG_SIZE];
     bool_t show_log;
+    bool_t was_connected;
+    char_t status_note[256];
 };
+
+static const real32_t i_SCALES[] = {1.f, 1.25f, 1.5f, 2.f};
+static real32_t i_scale = 1.f;
+static Font *i_ui_font = NULL;
+
+static void i_set_text_size(const uint32_t size)
+{
+    i_scale = i_SCALES[size < 4 ? size : 0];
+    if (i_ui_font != NULL)
+        font_destroy(&i_ui_font);
+    if (i_scale > 1.f)
+        i_ui_font = font_system(font_regular_size() * i_scale, 0);
+}
+
+static real32_t i_large_size(void)
+{
+    return (font_regular_size() + CAL_TEXT_LARGER) * i_scale;
+}
+
+static Font *i_large_font(void)
+{
+    return font_system(i_large_size(), 0);
+}
+
+static Label *i_new_label(void)
+{
+    Label *label = label_create();
+
+    if (i_ui_font != NULL)
+        label_font(label, i_ui_font);
+    return label;
+}
+
+static Button *i_new_button(void)
+{
+    Button *button = button_push();
+
+    if (i_ui_font != NULL)
+        button_font(button, i_ui_font);
+    return button;
+}
+
+static Button *i_new_check(void)
+{
+    Button *button = button_check();
+
+    if (i_ui_font != NULL)
+        button_font(button, i_ui_font);
+    return button;
+}
+
+static Edit *i_new_edit(void)
+{
+    Edit *edit = edit_create();
+
+    if (i_ui_font != NULL)
+        edit_font(edit, i_ui_font);
+    return edit;
+}
+
+static Edit *i_new_multiline(void)
+{
+    Edit *edit = edit_multiline();
+
+    if (i_ui_font != NULL)
+        edit_font(edit, i_ui_font);
+    return edit;
+}
+
+static TableView *i_new_table(void)
+{
+    TableView *table = tableview_create();
+
+    if (i_ui_font != NULL)
+        tableview_font(table, i_ui_font);
+    return table;
+}
+
+static TextView *i_new_textview(void)
+{
+    TextView *view = textview_create();
+
+    if (i_scale > 1.f)
+        textview_fsize(view, font_regular_size() * i_scale);
+    return view;
+}
+
+static void i_window_size(Window *window, const real32_t width, const real32_t height)
+{
+    S2Df screen = gui_resolution();
+    real32_t scaled_width = width * i_scale;
+    real32_t scaled_height = height * i_scale;
+
+    if (i_scale > 1.f && screen.width > 0 && scaled_width > screen.width * 0.9f)
+        scaled_width = screen.width * 0.9f;
+    if (i_scale > 1.f && screen.height > 0 && scaled_height > screen.height * 0.85f)
+        scaled_height = screen.height * 0.85f;
+    window_client_size(window, s2df(scaled_width, scaled_height));
+}
+
+static uint32_t i_row_height(void)
+{
+    return (uint32_t)(CAL_BUDDY_ROW_HEIGHT * i_scale);
+}
+
+static uint32_t i_photo_size(void)
+{
+    return (uint32_t)(CAL_PHOTO_SIZE * i_scale);
+}
 
 static void i_log(App *app, const char_t *text)
 {
@@ -256,16 +422,16 @@ static Layout *i_layout_with_log(App *app, Window *window, Layout *content, cons
     outer = layout_create(1, 2);
     box = layout_create(1, 2);
     bar = layout_create(4, 1);
-    title = label_create();
-    copy = button_push();
-    save = button_push();
-    clear = button_push();
+    title = i_new_label();
+    copy = i_new_button();
+    save = i_new_button();
+    clear = i_new_button();
 
     pane->app = app;
     pane->window = window;
     pane->outer = outer;
-    pane->view = textview_create();
-    textview_size(pane->view, s2df(width, 110));
+    pane->view = i_new_textview();
+    textview_size(pane->view, s2df(width * i_scale, 110 * i_scale));
     textview_editable(pane->view, FALSE);
     textview_wrap(pane->view, TRUE);
     textview_scroll_visible(pane->view, FALSE, TRUE);
@@ -332,11 +498,6 @@ static void i_account_log(Account *form, const char_t *text)
         i_log(form->app, text);
 }
 
-static void i_account_test_log(const char_t *text, void *context)
-{
-    i_account_log((Account *)context, text);
-}
-
 static void i_mask_identity(const char_t *text, char_t *out, const uint32_t size)
 {
     size_t length;
@@ -353,99 +514,38 @@ static void i_mask_identity(const char_t *text, char_t *out, const uint32_t size
         bstd_sprintf(out, size, "%.3s***%s", text, text + length - 4);
 }
 
-static bool_t i_valid_telegram_api_id(const char_t *text)
-{
-    bool_t nonzero;
-    size_t i;
-    size_t length;
-
-    if (text == NULL)
-        return FALSE;
-    length = strlen(text);
-    if (length == 0 || length > 10)
-        return FALSE;
-    nonzero = FALSE;
-    for (i = 0; i < length; i += 1)
-    {
-        if (text[i] < '0' || text[i] > '9')
-            return FALSE;
-        if (text[i] != '0')
-            nonzero = TRUE;
-    }
-    return nonzero;
-}
-
-static bool_t i_valid_telegram_api_hash(const char_t *text)
-{
-    size_t i;
-    size_t length;
-
-    if (text == NULL)
-        return FALSE;
-    length = strlen(text);
-    if (length != 32)
-        return FALSE;
-    for (i = 0; i < length; i += 1)
-    {
-        if (isxdigit((unsigned char)text[i]) == 0)
-            return FALSE;
-    }
-    return TRUE;
-}
-
-static bool_t i_telegram_app_credentials(App *app, char_t *api_id, const uint32_t id_size,
-                                         char_t *api_hash, const uint32_t hash_size)
-{
-    if (api_id == NULL || api_hash == NULL)
-        return FALSE;
-    api_id[0] = '\0';
-    api_hash[0] = '\0';
-    unref(app);
-#if defined(PHIRAP_HAVE_BAKED_TELEGRAM_APP)
-    if (i_valid_telegram_api_id(PHIRAP_TELEGRAM_APP_API_ID) == TRUE
-        && i_valid_telegram_api_hash(PHIRAP_TELEGRAM_APP_API_HASH) == TRUE)
-    {
-        bstd_sprintf(api_id, id_size, "%s", PHIRAP_TELEGRAM_APP_API_ID);
-        bstd_sprintf(api_hash, hash_size, "%s", PHIRAP_TELEGRAM_APP_API_HASH);
-        return TRUE;
-    }
-#endif
-    return FALSE;
-}
-
 static void i_show_status(App *app, const char_t *text)
 {
-    char_t line[256];
     char_t combined[512];
     const char_t *jid;
-    const char_t *marker;
-    const char_t *name;
+    uint32_t status;
 
     cassert_no_null(app);
     jid = cal_backend_account_jid(app->backend);
-    marker = cal_backend_active_account(app->backend);
-    name = cal_backend_account_name(app->backend);
-    if (marker != NULL && marker[0] != '\0' && strcmp(marker, name) != 0)
+    status = (uint32_t)cal_backend_status(app->backend);
+    app->was_connected = cal_backend_is_connected(app->backend);
+    if (text != app->status_note)
+        bstd_sprintf(app->status_note, sizeof(app->status_note), "%s", text != NULL ? text : "");
+
+    if (jid == NULL || jid[0] == '\0')
     {
-        if (jid != NULL && jid[0] != '\0')
-            bstd_sprintf(line, sizeof(line), "%s [%s] <%s> - %s", name, marker, jid,
-                         cal_backend_status_text(app->backend));
-        else
-            bstd_sprintf(line, sizeof(line), "%s [%s] - %s", name, marker,
-                         cal_backend_status_text(app->backend));
-    }
-    else if (jid != NULL && jid[0] != '\0')
-    {
-        bstd_sprintf(line, sizeof(line), "%s <%s> - %s", name, jid,
-                     cal_backend_status_text(app->backend));
+        bstd_sprintf(combined, sizeof(combined), "%s",
+                     "No account yet.\nChoose Accounts > Add Account...");
     }
     else
     {
-        bstd_sprintf(line, sizeof(line), "%s - %s", name,
-                     cal_backend_status_text(app->backend));
+        const char_t *name = cal_backend_active_account(app->backend);
+
+        if (name == NULL || name[0] == '\0')
+            name = cal_backend_account_name(app->backend);
+        bstd_sprintf(combined, sizeof(combined), "%s (%s): %s\n%s", name,
+                     i_protocol_name(cal_backend_protocol(app->backend)),
+                     app->was_connected == TRUE ? "connected" : "not connected",
+                     app->status_note);
     }
-    bstd_sprintf(combined, sizeof(combined), "%s\n%s", line, text != NULL ? text : "");
     label_text(app->status, combined);
+    if (popup_get_selected(app->status_popup) != status)
+        popup_selected(app->status_popup, status);
 }
 
 static void i_set_status(App *app, const char_t *text)
@@ -560,25 +660,192 @@ static void i_rebuild_rows(App *app)
     app->nrows = count;
 }
 
-static void i_refresh_table(App *app)
+static const CalBuddy *i_row_buddy(App *app, const uint32_t row)
 {
-    tableview_update(app->table);
+    if (row >= app->nrows)
+        return NULL;
+    return cal_backend_buddy(app->backend, app->rows[row]);
 }
 
-static const char_t *i_status_mark(const cal_status_t status)
+static uint32_t i_big_endian(const byte_t *data, const uint32_t size)
+{
+    uint32_t value = 0;
+    uint32_t i;
+
+    for (i = 0; i < size; i += 1)
+        value = (value << 8) | data[i];
+    return value;
+}
+
+static bool_t i_photo_is_complete(const byte_t *data, const uint32_t size)
+{
+    static const byte_t png[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool_t ended = FALSE;
+
+    if (size < 64)
+        return FALSE;
+    if (memcmp(data, png, sizeof(png)) == 0)
+    {
+        width = i_big_endian(data + 16, 4);
+        height = i_big_endian(data + 20, 4);
+        ended = memcmp(data + size - 8, "IEND", 4) == 0 ? TRUE : FALSE;
+    }
+    else if (data[0] == 0xFF && data[1] == 0xD8)
+    {
+        uint32_t pos = 2;
+        uint32_t i;
+
+        while (pos + 9 < size)
+        {
+            byte_t marker = data[pos + 1];
+            uint32_t length;
+
+            if (data[pos] != 0xFF)
+                return FALSE;
+            if (marker == 0xFF)
+            {
+                pos += 1;
+                continue;
+            }
+            if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8
+                && marker != 0xCC)
+            {
+                height = i_big_endian(data + pos + 5, 2);
+                width = i_big_endian(data + pos + 7, 2);
+                break;
+            }
+            length = i_big_endian(data + pos + 2, 2);
+            if (length < 2)
+                return FALSE;
+            pos += 2 + length;
+        }
+        for (i = size - 64; i + 1 < size; i += 1)
+        {
+            if (data[i] == 0xFF && data[i + 1] == 0xD9)
+                ended = TRUE;
+        }
+    }
+    return ended == TRUE && width > 0 && height > 0 && width <= CAL_PHOTO_MAX_SIDE
+                   && height <= CAL_PHOTO_MAX_SIDE
+               ? TRUE : FALSE;
+}
+
+static Image *i_load_photo(const char_t *path)
+{
+    Buffer *buffer = hfile_buffer(path, NULL);
+    Image *image = NULL;
+    Image *result = NULL;
+
+    if (buffer == NULL)
+        return NULL;
+    if (buffer_size(buffer) <= CAL_PHOTO_MAX_BYTES
+        && i_photo_is_complete(buffer_data(buffer), buffer_size(buffer)) == TRUE)
+        image = image_from_data(buffer_data(buffer), buffer_size(buffer));
+    buffer_destroy(&buffer);
+
+    if (image != NULL)
+    {
+        uint32_t width = image_width(image);
+        uint32_t height = image_height(image);
+        uint32_t side = width < height ? width : height;
+
+        if (side > 0)
+        {
+            if (width != height)
+            {
+                Image *square = image_trim(image, (width - side) / 2, (height - side) / 2,
+                                           side, side);
+
+                image_destroy(&image);
+                image = square;
+            }
+            result = image_scale(image, i_photo_size(), i_photo_size());
+        }
+        image_destroy(&image);
+    }
+    return result;
+}
+
+static const Image *i_buddy_photo(App *app, const uint32_t index, const CalBuddy *buddy)
+{
+    Photo *photo;
+
+    if (index >= PHIRAP_MAX_BUDDIES)
+        return NULL;
+    photo = &app->photos[index];
+    if (photo->version != buddy->photo_version)
+    {
+        if (photo->image != NULL)
+            image_destroy(&photo->image);
+        if (buddy->photo[0] != '\0')
+            photo->image = i_load_photo(buddy->photo);
+        photo->version = buddy->photo_version;
+    }
+    return photo->image;
+}
+
+static const char_t *i_status_name(const cal_status_t status)
 {
     switch (status)
     {
     case ekCAL_AVAILABLE:
-        return "[+]";
+        return "Available";
     case ekCAL_AWAY:
-        return "[~]";
+        return "Away";
     case ekCAL_BUSY:
-        return "[x]";
+        return "Busy";
     case ekCAL_OFFLINE:
     default:
-        return "[ ]";
+        return "Offline";
     }
+}
+
+static void i_list_tooltip(App *app)
+{
+    const CalBuddy *buddy = i_row_buddy(app, app->hover);
+    char_t text[640];
+    uint32_t count;
+    uint32_t n;
+
+    if (buddy == NULL)
+    {
+        view_tooltip(app->list, NULL);
+        return;
+    }
+    n = bstd_sprintf(text, sizeof(text), "%s\nAddress: %s\nAccount: %s (%s)\nStatus: %s",
+                     buddy->name[0] != '\0' ? buddy->name : buddy->handle, buddy->handle,
+                     cal_backend_active_account(app->backend),
+                     i_protocol_name(cal_backend_protocol(app->backend)),
+                     i_status_name(buddy->status));
+    if (buddy->status_text[0] != '\0' && n < sizeof(text))
+        n += bstd_sprintf(text + n, sizeof(text) - n, "\nMessage: %s", buddy->status_text);
+    count = cal_backend_message_count(app->backend, app->rows[app->hover]);
+    if (count > 0 && n < sizeof(text))
+    {
+        const CalMessage *message = cal_backend_message(app->backend, app->rows[app->hover],
+                                                        count - 1);
+
+        if (message != NULL)
+            bstd_sprintf(text + n, sizeof(text) - n, "\nLast chat: %s", message->time);
+    }
+    view_tooltip(app->list, text);
+}
+
+static void i_refresh_table(App *app)
+{
+    if (app->selected != CAL_NO_ROW && app->selected >= app->nrows)
+        app->selected = CAL_NO_ROW;
+    if (app->hover != CAL_NO_ROW)
+    {
+        if (app->hover >= app->nrows)
+            app->hover = CAL_NO_ROW;
+        i_list_tooltip(app);
+    }
+    view_content_size(app->list, s2df(1, (real32_t)(app->nrows * i_row_height())),
+                      s2df(10, (real32_t)i_row_height()));
+    view_update(app->list);
 }
 
 static void i_apply_status(App *app, const cal_status_t status, const char_t *text)
@@ -594,57 +861,130 @@ static void i_apply_status(App *app, const cal_status_t status, const char_t *te
     i_log(app, line);
 }
 
-static const CalBuddy *i_row_buddy(App *app, const uint32_t row)
+static color_t i_status_color(const cal_status_t status)
 {
-    if (row >= app->nrows)
-        return NULL;
-    return cal_backend_buddy(app->backend, app->rows[row]);
+    switch (status)
+    {
+    case ekCAL_AVAILABLE:
+        return color_rgb(46, 170, 80);
+    case ekCAL_AWAY:
+        return color_rgb(240, 150, 30);
+    case ekCAL_BUSY:
+        return color_rgb(215, 55, 55);
+    case ekCAL_OFFLINE:
+    default:
+        return color_rgb(140, 140, 140);
+    }
 }
 
-static void i_OnTableData(App *app, Event *e)
+static void i_draw_status(DCtx *ctx, const cal_status_t status, const real32_t x,
+                          const real32_t y, const real32_t radius)
 {
-    switch (event_type(e))
+    draw_fill_color(ctx, gui_view_color());
+    draw_circle(ctx, ekFILL, x, y, radius + 2);
+    draw_fill_color(ctx, i_status_color(status));
+    draw_circle(ctx, ekFILL, x, y, radius);
+    if (status == ekCAL_OFFLINE)
     {
-    case ekGUI_EVENT_TBL_NROWS:
-        *event_result(e, uint32_t) = app->nrows;
-        break;
-
-    case ekGUI_EVENT_TBL_CELL:
+        draw_fill_color(ctx, gui_view_color());
+        draw_circle(ctx, ekFILL, x, y, radius * 0.55f);
+    }
+    else if (status == ekCAL_BUSY)
     {
-        const EvTbPos *pos = event_params(e, EvTbPos);
-        EvTbCell *cell = event_result(e, EvTbCell);
-        const CalBuddy *buddy = i_row_buddy(app, pos->row);
+        draw_fill_color(ctx, color_rgb(255, 255, 255));
+        draw_rect(ctx, ekFILL, x - radius * 0.55f, y - radius * 0.17f,
+                  radius * 1.1f, radius * 0.34f);
+    }
+}
 
-        cell->align = ekLEFT;
-        cell->text = "";
+static void i_OnListDraw(App *app, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    const real32_t height = (real32_t)i_row_height();
+    const real32_t photo_size = (real32_t)i_photo_size();
+    const real32_t photo_x = 6;
+    const real32_t text_x = photo_x + photo_size + 10;
+    uint32_t row = p->y > 0 ? (uint32_t)(p->y / height) : 0;
 
-        if (buddy != NULL)
+    draw_fill_color(p->ctx, gui_view_color());
+    draw_rect(p->ctx, ekFILL, p->x, p->y, p->width, p->height);
+    draw_text_align(p->ctx, ekLEFT, ekCENTER);
+    draw_text_trim(p->ctx, ekELLIPEND);
+    draw_text_width(p->ctx, p->width > text_x + 20 ? p->width - text_x - 8 : 12);
+
+    for (; row < app->nrows && (real32_t)row * height < p->y + p->height; row += 1)
+    {
+        const CalBuddy *buddy = i_row_buddy(app, row);
+        const Image *photo;
+        real32_t y = (real32_t)row * height;
+        real32_t photo_y = y + (height - photo_size) / 2;
+        char_t status_text[128];
+        char_t *line_end;
+
+        if (buddy == NULL)
+            continue;
+        if (row == app->selected || row == app->hover)
         {
-            switch (pos->col)
-            {
-            case 0:
-                cell->text = i_status_mark(buddy->status);
-                cell->align = ekCENTER;
-                break;
-            case 1:
-                cell->text = buddy->name;
-                break;
-            case 2:
-                cell->text = buddy->handle;
-                break;
-            case 3:
-                cell->text = buddy->status_text;
-                break;
-            default:
-                break;
-            }
+            draw_fill_color(p->ctx, row == app->selected ? color_rgba(70, 130, 220, 90)
+                                                         : color_rgba(128, 128, 128, 50));
+            draw_rect(p->ctx, ekFILL, p->x, y, p->width, height);
         }
-        break;
-    }
 
-    default:
-        break;
+        photo = i_buddy_photo(app, app->rows[row], buddy);
+        if (photo != NULL)
+        {
+            draw_image(p->ctx, photo, photo_x, photo_y);
+            i_draw_status(p->ctx, buddy->status, photo_x + photo_size - 4,
+                          photo_y + photo_size - 4, 5 * i_scale);
+        }
+        else
+        {
+            i_draw_status(p->ctx, buddy->status, photo_x + photo_size / 2,
+                          y + height / 2, 9 * i_scale);
+        }
+
+        bstd_sprintf(status_text, sizeof(status_text), "%s", buddy->status_text);
+        line_end = strpbrk(status_text, "\r\n");
+        if (line_end != NULL)
+            *line_end = '\0';
+        draw_font(p->ctx, app->list_font);
+        draw_text_color(p->ctx, gui_label_color());
+        draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
+                  status_text[0] != '\0' ? y + height * 0.32f : y + height / 2);
+        if (status_text[0] != '\0')
+        {
+            draw_font(p->ctx, app->list_small);
+            draw_text_color(p->ctx, color_rgb(140, 140, 140));
+            draw_text(p->ctx, status_text, text_x, y + height * 0.73f);
+        }
     }
+}
+
+static uint32_t i_list_row(const App *app, const real32_t y)
+{
+    uint32_t row = y >= 0 ? (uint32_t)(y / (real32_t)i_row_height()) : CAL_NO_ROW;
+
+    return row < app->nrows ? row : CAL_NO_ROW;
+}
+
+static void i_OnListMove(App *app, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    uint32_t row = i_list_row(app, p->y);
+
+    if (row != app->hover)
+    {
+        app->hover = row;
+        i_list_tooltip(app);
+        view_update(app->list);
+    }
+}
+
+static void i_OnListExit(App *app, Event *e)
+{
+    app->hover = CAL_NO_ROW;
+    view_update(app->list);
+    unref(e);
 }
 
 static void i_refresh_chat(Chat *chat)
@@ -669,6 +1009,29 @@ static void i_refresh_chat(Chat *chat)
 
     chat->rendered = count;
     textview_scroll_caret(chat->text);
+}
+
+static void i_OnFocusInput(App *app, Event *e)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        if (app->focus_chat != NULL && app->chats[i] == app->focus_chat)
+        {
+            window_focus(app->chats[i]->window, guicontrol(app->chats[i]->input));
+            break;
+        }
+    }
+    app->focus_chat = NULL;
+    unref(e);
+}
+
+static void i_focus_input(App *app, Chat *chat)
+{
+    window_focus(chat->window, guicontrol(chat->input));
+    app->focus_chat = chat;
+    gui_OnIdle(listener(app, i_OnFocusInput, App));
 }
 
 static void i_OnChatEmotion(Chat *chat, Event *e)
@@ -715,6 +1078,7 @@ static void i_OnChatSend(Chat *chat, Event *e)
         }
     }
 
+    i_focus_input(chat->app, chat);
     unref(e);
 }
 
@@ -724,8 +1088,26 @@ static void i_OnChatClose(Chat *chat, Event *e)
     unref(e);
 }
 
+static V2Df i_chat_origin(const App *app)
+{
+    V2Df origin = window_get_origin(app->window);
+    S2Df size = window_get_size(app->window);
+    uint32_t open = 0;
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        if (app->chats[i] != NULL)
+            open += 1;
+    }
+    origin.x += size.width + 8 + (real32_t)(open % 8) * 30;
+    origin.y += (real32_t)(open % 8) * 30;
+    return origin;
+}
+
 static void i_open_chat(App *app, const uint32_t index)
 {
+    Font *font;
     Chat *chat;
     Panel *panel;
     Layout *layout;
@@ -733,7 +1115,7 @@ static void i_open_chat(App *app, const uint32_t index)
     Layout *bottom;
     Button *emotion;
     Button *send;
-    char_t title[160];
+    char_t title[256];
     const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
 
     if (buddy == NULL || index >= CAL_MAX_CHATS)
@@ -741,8 +1123,14 @@ static void i_open_chat(App *app, const uint32_t index)
 
     if (app->chats[index] != NULL)
     {
-        window_show(app->chats[index]->window);
-        window_focus(app->chats[index]->window, guicontrol(app->chats[index]->input));
+        Window *window = app->chats[index]->window;
+        V2Df origin = window_get_origin(window);
+
+        window_hide(window);
+        window_show(window);
+        if (origin.x != 0 || origin.y != 0)
+            window_origin(window, origin);
+        i_focus_input(app, app->chats[index]);
         return;
     }
 
@@ -751,24 +1139,29 @@ static void i_open_chat(App *app, const uint32_t index)
     chat->index = index;
     bstd_sprintf(chat->handle, sizeof(chat->handle), "%s", buddy->handle);
     chat->window = window_create(ekWINDOW_STDRES);
-    chat->text = textview_create();
-    chat->input = edit_multiline();
-    emotion = button_push();
-    send = button_push();
+    chat->text = i_new_textview();
+    chat->input = i_new_multiline();
+    emotion = i_new_button();
+    send = i_new_button();
 
-    bstd_sprintf(title, sizeof(title), "Conversation with %s", buddy->name);
+    bstd_sprintf(title, sizeof(title), "%s (%s)", buddy->name[0] != '\0' ? buddy->name : buddy->handle, buddy->handle);
     window_title(chat->window, title);
-    window_origin(chat->window, v2df(260, 180));
+    window_origin(chat->window, i_chat_origin(app));
     window_OnClose(chat->window, listener(chat, i_OnChatClose, Chat));
 
-    textview_size(chat->text, s2df(760, 280));
-    edit_height(chat->input, 110);
+    textview_size(chat->text, s2df(760 * i_scale, 280 * i_scale));
+    font = i_large_font();
+    textview_fsize(chat->text, i_large_size());
+    edit_font(chat->input, font);
+    button_font(emotion, font);
+    font_destroy(&font);
+    edit_height(chat->input, 110 * i_scale);
     edit_phtext(chat->input, "Type a message");
     button_text(emotion, "🙂 Emotions");
-    button_width(emotion, 130);
+    button_width(emotion, 150 * i_scale);
     button_OnClick(emotion, listener(chat, i_OnChatEmotion, Chat));
     button_text(send, "Send");
-    button_width(send, 80);
+    button_width(send, 80 * i_scale);
     button_OnClick(send, listener(chat, i_OnChatSend, Chat));
 
     layout = layout_create(1, 3);
@@ -794,22 +1187,72 @@ static void i_open_chat(App *app, const uint32_t index)
     panel_layout(panel, i_layout_with_log(app, chat->window, layout, 760));
     window_panel(chat->window, panel);
     window_defbutton(chat->window, send);
-    window_client_size(chat->window, s2df(880, 620));
+    i_window_size(chat->window, 880, 620);
 
     app->chats[index] = chat;
     i_refresh_chat(chat);
     window_show(chat->window);
-    window_focus(chat->window, guicontrol(chat->input));
+    i_focus_input(app, chat);
 }
 
-static void i_OnRowClick(App *app, Event *e)
+static void i_OnListClick(App *app, Event *e)
 {
-    const EvTbRow *p = event_params(e, EvTbRow);
+    const EvMouse *p = event_params(e, EvMouse);
+    uint32_t row = i_list_row(app, p->y);
 
-    if (p != NULL && p->row < app->nrows)
-        i_open_chat(app, app->rows[p->row]);
+    if (p->button == ekGUI_MOUSE_LEFT && row != CAL_NO_ROW)
+    {
+        app->selected = row;
+        view_update(app->list);
+        i_open_chat(app, app->rows[row]);
+    }
+}
 
-    unref(e);
+static void i_OnListKey(App *app, Event *e)
+{
+    const EvKey *p = event_params(e, EvKey);
+    uint32_t row = app->selected;
+    V2Df pos;
+    S2Df size;
+    real32_t top;
+    real32_t height;
+
+    if (app->nrows == 0)
+        return;
+    switch (p->key)
+    {
+    case ekKEY_UP:
+        row = row == CAL_NO_ROW || row == 0 ? 0 : row - 1;
+        break;
+    case ekKEY_DOWN:
+        row = row == CAL_NO_ROW ? 0 : row + 1;
+        if (row >= app->nrows)
+            row = app->nrows - 1;
+        break;
+    case ekKEY_HOME:
+        row = 0;
+        break;
+    case ekKEY_END:
+        row = app->nrows - 1;
+        break;
+    case ekKEY_RETURN:
+    case ekKEY_NUMRET:
+        if (row < app->nrows)
+            i_open_chat(app, app->rows[row]);
+        return;
+    default:
+        return;
+    }
+
+    app->selected = row;
+    height = (real32_t)i_row_height();
+    top = (real32_t)row * height;
+    view_viewport(app->list, &pos, &size);
+    if (top < pos.y)
+        view_scroll_y(app->list, top);
+    else if (top + height > pos.y + size.height)
+        view_scroll_y(app->list, top + height - size.height);
+    view_update(app->list);
 }
 
 static void i_OnFilterChange(App *app, Event *e)
@@ -818,23 +1261,21 @@ static void i_OnFilterChange(App *app, Event *e)
 
     bstd_sprintf(app->search, sizeof(app->search), "%s", text != NULL ? text : "");
     i_rebuild_rows(app);
-    tableview_deselect_all(app->table);
+    app->selected = CAL_NO_ROW;
     i_refresh_table(app);
     unref(e);
 }
 
 static void i_OnMessage(App *app, Event *e)
 {
-    uint32_t row = 0;
-    const ArrSt(uint32_t) *selected = tableview_selected(app->table);
-
-    if (arrst_size(selected, uint32_t) > 0)
-        row = *arrst_get_const(selected, 0, uint32_t);
+    uint32_t row = app->selected;
 
     if (app->nrows == 0)
-        i_set_status(app, "No buddy to message.");
+        i_set_status(app, "Your buddy list is empty.");
     else if (row < app->nrows)
         i_open_chat(app, app->rows[row]);
+    else
+        i_set_status(app, "Click a buddy to start a chat.");
 
     unref(e);
 }
@@ -858,165 +1299,39 @@ static const char_t *i_protocol_name(const char_t *protocol)
     return i_protocol_index(protocol) == 1 ? "Telegram" : "XMPP";
 }
 
-static bool_t i_form_telegram(const Account *form)
-{
-    return form != NULL && form->protocol != NULL
-               && i_protocol_index(form->protocol) == 1 ? TRUE : FALSE;
-}
-
-static bool_t i_telegram_bot_mode(const Account *form)
-{
-    return form != NULL && form->bot_mode != NULL
-               && button_get_state(form->bot_mode) == ekGUI_ON ? TRUE : FALSE;
-}
-
-static void i_update_telegram_fields(Account *form)
-{
-    bool_t bot = i_telegram_bot_mode(form);
-
-    label_text(form->identity_label, bot == TRUE ? "Bot token:" : "Phone number:");
-    edit_phtext(form->jid, bot == TRUE ? "123456:TOKEN" : "+66812345678");
-    label_text(form->password_label, bot == TRUE ? "Not used:" : "Login code / 2FA:");
-    edit_phtext(form->password, bot == TRUE ? "Leave empty" : "Enter after Test");
-    edit_editable(form->password, bot == FALSE);
-    if (bot == TRUE)
-        edit_text(form->password, "");
-    label_text(form->result, bot == TRUE
-        ? "Paste the bot token from BotFather, then click Test Connection or Save."
-        : "1) Click Test Connection. 2) Enter the code Telegram sends. 3) Click Test Connection again.");
-}
-
-static void i_OnTelegramBotChange(Account *form, Event *e)
-{
-    i_update_telegram_fields(form);
-    i_account_log(form, i_telegram_bot_mode(form) == TRUE
-                  ? "Identity mode changed to bot token."
-                  : "Identity mode changed to phone number.");
-    unref(e);
-}
-
 static void i_OnTest(Account *form, Event *e)
 {
     const char_t *jid = edit_get_text(form->jid);
     const char_t *password = edit_get_text(form->password);
-    const char_t *api_id = form->api_id;
-    const char_t *api_hash = form->api_hash;
-    bool_t telegram = i_form_telegram(form);
+    const char_t *server = edit_get_text(form->server);
     char_t line[320];
     char_t identity[96];
 
-    i_account_log(form, "=== Test Connection clicked ===");
-    bstd_sprintf(line, sizeof(line), "Protocol: %s", form->protocol);
-    i_account_log(form, line);
-    if (telegram == TRUE)
+    if (jid == NULL || jid[0] == '\0' || password == NULL || password[0] == '\0')
     {
-        bstd_sprintf(line, sizeof(line), "Identity mode: %s",
-                     i_telegram_bot_mode(form) == TRUE ? "bot token" : "phone number");
-        i_account_log(form, line);
-        if (i_telegram_bot_mode(form) == TRUE)
-            i_account_log(form, "Identity: bot token hidden from log.");
-        else
-        {
-            i_mask_identity(jid, identity, sizeof(identity));
-            bstd_sprintf(line, sizeof(line), "Phone: %s", identity);
-            i_account_log(form, line);
-        }
-        i_account_log(form, i_valid_telegram_api_id(api_id) == TRUE
-                            && i_valid_telegram_api_hash(api_hash) == TRUE
-                                ? "Telegram app credentials: configured."
-                                : "Telegram app credentials: missing.");
-        bstd_sprintf(line, sizeof(line), "Login code supplied: %s",
-                     password != NULL && password[0] != '\0' ? "yes" : "no");
-        i_account_log(form, line);
-    }
-    else
-    {
-        i_mask_identity(jid, identity, sizeof(identity));
-        bstd_sprintf(line, sizeof(line), "JID: %s", identity);
-        i_account_log(form, line);
-    }
-
-    if (jid == NULL || jid[0] == '\0')
-    {
-        label_text(form->result, telegram == TRUE
-            ? "Enter a phone number or bot token to test."
-            : "Enter a JID to test.");
-        i_account_log(form, "Stopped: identity is empty.");
-    }
-    else if (telegram == TRUE)
-    {
-        if (i_valid_telegram_api_id(api_id) == FALSE)
-        {
-            label_text(form->result, "This build has no Telegram app API ID. Ask the builder to set telegram-app.json.");
-            i_account_log(form, "Stopped: API ID must be digits only and greater than zero.");
-        }
-        else if (i_valid_telegram_api_hash(api_hash) == FALSE)
-        {
-            label_text(form->result, "This build has no Telegram app API hash. Ask the builder to set telegram-app.json.");
-            i_account_log(form, "Stopped: API hash must be 32 hex characters.");
-        }
-        else if (cal_backend_telegram_available() == FALSE)
-        {
-            label_text(form->result, "Telegram support is not available in this build.");
-            i_account_log(form, "Stopped: this build has no Telegram backend.");
-        }
-        else
-        {
-            bool_t connected;
-
-            label_text(form->result, "Testing connection...");
-            i_account_log(form, "Calling TDLib test client; waiting up to 10 seconds.");
-            connected = cal_backend_test_connection_logged(form->protocol, jid, password, "",
-                                                           api_id, api_hash,
-                                                           i_account_test_log, form);
-            bstd_sprintf(line, sizeof(line), "Test client returned: %s.",
-                         connected == TRUE ? "connected" : "not connected");
-            i_account_log(form, line);
-            if (connected == TRUE)
-            {
-                label_text(form->result, "Connected.");
-                i_account_log(form, "Telegram test session authorized.");
-            }
-            else if (i_telegram_bot_mode(form) == TRUE)
-            {
-                label_text(form->result, "Bot login failed. Check the token and API ID/hash.");
-                i_account_log(form, "Bot authorization did not finish. Check token and API ID/hash.");
-            }
-            else
-            {
-                label_text(form->result, "Code required? Enter it in Login code / 2FA and click Test Connection again.");
-                i_account_log(form, "Waiting for login code. Put it in Login code / 2FA and click Test Connection again.");
-            }
-        }
-    }
-    else if (password == NULL || password[0] == '\0')
-    {
-        label_text(form->result, "Enter JID and password to test.");
-        i_account_log(form, "Stopped: password is empty.");
+        label_text(form->result, "Enter your chat address and password first.");
     }
     else if (cal_backend_xmpp_available() == FALSE)
     {
         label_text(form->result, "XMPP support is not available in this build.");
-        i_account_log(form, "Stopped: this build has no XMPP backend.");
+        i_account_log(form, "XMPP support is not available in this build.");
     }
     else
     {
-        const char_t *server = form->server != NULL ? edit_get_text(form->server) : "";
-        bool_t connected;
-
-        label_text(form->result, "Testing connection...");
-        bstd_sprintf(line, sizeof(line), "Server: %s", server != NULL && server[0] != '\0' ? server : "(default)");
+        i_mask_identity(jid, identity, sizeof(identity));
+        bstd_sprintf(line, sizeof(line), "Testing XMPP connection: %s, server %s", identity,
+                     server != NULL && server[0] != '\0' ? server : "(default)");
         i_account_log(form, line);
-        connected = cal_backend_test_connection_logged(form->protocol, jid, password, server,
-                                                       api_id, api_hash,
-                                                       i_account_test_log, form);
-        bstd_sprintf(line, sizeof(line), "Test client returned: %s.",
-                     connected == TRUE ? "connected" : "not connected");
-        i_account_log(form, line);
-        if (connected == TRUE)
+        if (cal_backend_test_connection(jid, password, server) == TRUE)
+        {
             label_text(form->result, "Connected.");
+            i_account_log(form, "Test: connected.");
+        }
         else
-            label_text(form->result, "Connection failed or timed out.");
+        {
+            label_text(form->result, "Could not connect. Check the address, the password and your internet connection.");
+            i_account_log(form, "Test: connection failed or timed out.");
+        }
     }
 
     unref(e);
@@ -1029,18 +1344,13 @@ static void i_OnAccountOk(Account *form, Event *e)
     const char_t *jid_text = edit_get_text(form->jid);
     const char_t *password_text = edit_get_text(form->password);
     const char_t *server_text = form->server != NULL ? edit_get_text(form->server) : "";
-    const char_t *api_id_text = form->api_id;
-    const char_t *api_hash_text = form->api_hash;
     CalAccount account;
     char_t name[64];
     char_t jid[128];
     char_t password[128];
     char_t server[128];
-    char_t api_id[32];
-    char_t api_hash[64];
     char_t saved_name[64];
     char_t connecting[128];
-    bool_t telegram = i_form_telegram(form);
     bool_t auto_connect = button_get_state(form->auto_connect) == ekGUI_ON;
     App *app = form->app;
     char_t line[320];
@@ -1050,10 +1360,6 @@ static void i_OnAccountOk(Account *form, Event *e)
     bstd_sprintf(jid, sizeof(jid), "%s", jid_text != NULL ? jid_text : "");
     bstd_sprintf(password, sizeof(password), "%s", password_text != NULL ? password_text : "");
     bstd_sprintf(server, sizeof(server), "%s", server_text != NULL ? server_text : "");
-    bstd_sprintf(api_id, sizeof(api_id), "%s", api_id_text != NULL ? api_id_text : "");
-    bstd_sprintf(api_hash, sizeof(api_hash), "%s", api_hash_text != NULL ? api_hash_text : "");
-    if (telegram == TRUE && i_telegram_bot_mode(form) == TRUE)
-        password[0] = '\0';
 
     if (name[0] == '\0')
         bstd_sprintf(name, sizeof(name), "%s", form->protocol);
@@ -1063,48 +1369,16 @@ static void i_OnAccountOk(Account *form, Event *e)
     i_account_log(form, line);
     bstd_sprintf(line, sizeof(line), "Protocol: %s", form->protocol);
     i_account_log(form, line);
-    if (telegram == TRUE && i_telegram_bot_mode(form) == TRUE)
-        i_account_log(form, "Identity: bot token hidden from log.");
-    else
-    {
-        i_mask_identity(jid, identity, sizeof(identity));
-        bstd_sprintf(line, sizeof(line), "Identity: %s", identity);
-        i_account_log(form, line);
-    }
-    bstd_sprintf(line, sizeof(line), "Login code supplied: %s",
-                 password[0] != '\0' ? "yes" : "no");
+    i_mask_identity(jid, identity, sizeof(identity));
+    bstd_sprintf(line, sizeof(line), "Address: %s", identity);
     i_account_log(form, line);
     bstd_sprintf(line, sizeof(line), "Auto-connect: %s",
                  auto_connect == TRUE ? "yes" : "no");
     i_account_log(form, line);
 
-    if (jid[0] == '\0')
+    if (jid[0] == '\0' || password[0] == '\0')
     {
-        label_text(form->result, telegram == TRUE
-            ? "Enter a phone number or bot token before saving."
-            : "Enter an identity before saving.");
-        i_account_log(form, "Stopped: identity is empty.");
-        unref(e);
-        return;
-    }
-    if (telegram == TRUE && i_valid_telegram_api_id(api_id) == FALSE)
-    {
-        label_text(form->result, "This build has no Telegram app API ID. Ask the builder to set telegram-app.json.");
-        i_account_log(form, "Stopped: API ID must be digits only and greater than zero.");
-        unref(e);
-        return;
-    }
-    if (telegram == TRUE && i_valid_telegram_api_hash(api_hash) == FALSE)
-    {
-        label_text(form->result, "This build has no Telegram app API hash. Ask the builder to set telegram-app.json.");
-        i_account_log(form, "Stopped: API hash must be 32 hex characters.");
-        unref(e);
-        return;
-    }
-    if (telegram == FALSE && password[0] == '\0')
-    {
-        label_text(form->result, "Enter JID and password before saving.");
-        i_account_log(form, "Stopped: password is empty.");
+        label_text(form->result, "Enter your chat address and password first.");
         unref(e);
         return;
     }
@@ -1154,7 +1428,7 @@ static void i_OnAccountOk(Account *form, Event *e)
     i_account_log(form, "Starting saved connection worker.");
 
     if (cal_backend_connect(app->backend, form->protocol, jid, password, server,
-                            api_id, api_hash) == TRUE)
+                            NULL, NULL) == TRUE)
     {
         bstd_sprintf(connecting, sizeof(connecting), "%s account saved; connecting", form->protocol);
         i_set_status(app, connecting);
@@ -1193,22 +1467,22 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(2, 9);
     Layout *buttons = layout_create(3, 1);
-    Label *name_label = label_create();
-    Label *jid_label = label_create();
-    Label *password_label = label_create();
-    Label *server_label = label_create();
-    Label *status_label = label_create();
-    Label *result_label = label_create();
-    Label *result = label_create();
-    Edit *name = edit_create();
-    Edit *jid = edit_create();
-    Edit *password = edit_create();
-    Edit *server = edit_create();
-    Edit *status = edit_create();
-    Button *auto_connect = button_check();
-    Button *test = button_push();
-    Button *save = button_push();
-    Button *cancel = button_push();
+    Label *name_label = i_new_label();
+    Label *jid_label = i_new_label();
+    Label *password_label = i_new_label();
+    Label *server_label = i_new_label();
+    Label *status_label = i_new_label();
+    Label *result_label = i_new_label();
+    Label *result = i_new_label();
+    Edit *name = i_new_edit();
+    Edit *jid = i_new_edit();
+    Edit *password = i_new_edit();
+    Edit *server = i_new_edit();
+    Edit *status = i_new_edit();
+    Button *auto_connect = i_new_check();
+    Button *test = i_new_button();
+    Button *save = i_new_button();
+    Button *cancel = i_new_button();
     Panel *panel = panel_create();
     CalAccount copy;
     char_t title[128];
@@ -1221,7 +1495,6 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
 
     form.app = app;
     form.window = window;
-    form.bot_mode = NULL;
     form.protocol = "XMPP";
     form.name = name;
     form.jid = jid;
@@ -1229,12 +1502,7 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     form.server = server;
     form.status = status;
     form.auto_connect = auto_connect;
-    form.identity_label = jid_label;
-    form.password_label = password_label;
-    form.server_label = server_label;
     form.result = result;
-    bstd_sprintf(form.api_id, sizeof(form.api_id), "%s", "");
-    bstd_sprintf(form.api_hash, sizeof(form.api_hash), "%s", "");
     form.is_new = is_new;
     form.accepted = FALSE;
     bstd_sprintf(form.original, sizeof(form.original), "%s",
@@ -1258,26 +1526,27 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
                  is_new == TRUE ? "Add XMPP account" : "Edit XMPP account");
     window_title(window, title);
     label_text(name_label, "Account name:");
-    label_text(jid_label, "JID:");
+    label_text(jid_label, "Chat address:");
     label_text(password_label, "Password:");
-    label_text(server_label, "Server:");
+    label_text(server_label, "Server (optional):");
     label_text(status_label, "Status:");
     label_text(result_label, "Result:");
     label_text(result, "Not tested");
     label_multiline(result, TRUE);
-    label_width(result, 320);
+    label_width(result, 320 * i_scale);
     edit_text(name, name_value);
     edit_text(jid, jid_value);
     edit_text(password, password_value);
     edit_text(server, server_value);
     edit_text(status, cal_backend_status_text(app->backend));
+    edit_phtext(jid, "name@server.com");
     edit_passmode(password, TRUE);
-    button_state(auto_connect, copy.auto_connect == TRUE ? ekGUI_ON : ekGUI_OFF);
-    edit_width(name, 320);
-    edit_width(jid, 320);
-    edit_width(password, 320);
-    edit_width(server, 320);
-    edit_width(status, 320);
+    button_state(auto_connect, is_new == TRUE || copy.auto_connect == TRUE ? ekGUI_ON : ekGUI_OFF);
+    edit_width(name, 320 * i_scale);
+    edit_width(jid, 320 * i_scale);
+    edit_width(password, 320 * i_scale);
+    edit_width(server, 320 * i_scale);
+    edit_width(status, 320 * i_scale);
     button_text(auto_connect, "Connect automatically on startup");
     button_text(test, "Test Connection");
     button_text(save, "Save");
@@ -1313,7 +1582,7 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
 
     panel_layout(panel, i_layout_with_log(app, window, layout, 500));
     window_panel(window, panel);
-    window_client_size(window, s2df(560, 440 + i_log_height(app)));
+    i_window_size(window, 560, 440 + i_log_height(app));
     window_defbutton(window, save);
     window_modal(window, parent != NULL ? parent : app->window);
     i_release_log(app, window);
@@ -1322,142 +1591,604 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     return form.accepted;
 }
 
-static bool_t i_open_telegram_form(App *app, Window *parent, const CalAccount *source,
-                                   const char_t *original, const bool_t is_new)
+static void i_refresh_accounts_menu(App *app)
 {
-    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
-    Layout *layout = layout_create(2, 9);
-    Layout *buttons = layout_create(3, 1);
-    Label *name_label = label_create();
-    Label *identity_label = label_create();
-    Label *code_label = label_create();
-    Label *status_label = label_create();
-    Label *result_label = label_create();
-    Label *result = label_create();
-    Edit *name = edit_create();
-    Edit *jid = edit_create();
-    Edit *password = edit_create();
-    Edit *status = edit_create();
-    Button *bot_mode = button_check();
-    Button *auto_connect = button_check();
-    Button *test = button_push();
-    Button *save = button_push();
-    Button *cancel = button_push();
-    Panel *panel = panel_create();
-    CalAccount copy;
-    char_t title[128];
-    char_t name_value[64];
-    char_t jid_value[128];
-    char_t password_value[128];
+    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
+    const char_t *active = cal_backend_active_account(app->backend);
+    uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
     uint32_t i;
-    Account form;
 
+    for (i = 0; i < PHIRAP_MAX_ACCOUNTS; i += 1)
+    {
+        MenuItem *item = app->account_items[i];
+
+        if (item == NULL)
+            continue;
+        if (i < count)
+        {
+            char_t text[128];
+
+            bstd_sprintf(text, sizeof(text), "%s (%s)", accounts[i].name,
+                         i_protocol_name(accounts[i].protocol));
+            menuitem_text(item, text);
+            menuitem_state(item, active != NULL && strcmp(active, accounts[i].name) == 0
+                                     ? ekGUI_ON : ekGUI_OFF);
+        }
+        menuitem_visible(item, i < count ? TRUE : FALSE);
+    }
+}
+
+static void i_activate_account(App *app, const CalAccount *account)
+{
+    if (cal_backend_select_account(app->backend, account->name) == TRUE)
+    {
+        i_rebuild_rows(app);
+        app->selected = CAL_NO_ROW;
+        i_refresh_table(app);
+        if (account->jid[0] != '\0'
+            && (i_protocol_index(account->protocol) == 1 || account->password[0] != '\0'))
+        {
+            if (cal_backend_connect(app->backend, account->protocol, account->jid,
+                                    account->password, account->server,
+                                    NULL, NULL) == TRUE)
+            {
+                char_t text[96];
+
+                bstd_sprintf(text, sizeof(text), "Connecting to %s",
+                             i_protocol_name(account->protocol));
+                i_set_status(app, text);
+            }
+            else
+            {
+                i_set_status(app, cal_backend_connection_text(app->backend));
+            }
+        }
+        else
+        {
+            i_set_status(app, "This account needs an address and a password.");
+        }
+    }
+    else
+    {
+        i_set_status(app, "Could not select account.");
+    }
+
+    i_refresh_accounts_menu(app);
+}
+
+static void i_OnAccountItem(App *app, Event *e)
+{
+    const MenuItem *sender = event_sender(e, MenuItem);
+    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
+    uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
+    uint32_t i;
+
+    for (i = 0; i < count; i += 1)
+    {
+        if (app->account_items[i] == sender)
+        {
+            const char_t *active = cal_backend_active_account(app->backend);
+
+            if (active != NULL && strcmp(active, accounts[i].name) == 0
+                && cal_backend_is_connected(app->backend) == TRUE)
+                i_set_status(app, "This account is already connected.");
+            else
+                i_activate_account(app, &accounts[i]);
+            break;
+        }
+    }
+    unref(e);
+}
+
+static bool_t i_telegram_identity(const char_t *text, char_t *out, const uint32_t size)
+{
+    uint32_t n = 0;
+    uint32_t digits = 0;
+    const char_t *p = text;
+
+    if (text == NULL || size < 2)
+        return FALSE;
+    while (*p == ' ')
+        p += 1;
+    if (strchr(p, ':') != NULL)
+    {
+        while (*p != '\0' && *p != ' ' && n + 1 < size)
+            out[n++] = *p++;
+        out[n] = '\0';
+        return out[0] >= '0' && out[0] <= '9' ? TRUE : FALSE;
+    }
+
+    out[n++] = '+';
+    if (*p == '+')
+        p += 1;
+    else if (p[0] == '0' && p[1] == '0')
+        p += 2;
+    if (*p == '0')
+        return FALSE;
+    for (; *p != '\0'; p += 1)
+    {
+        if (*p >= '0' && *p <= '9')
+        {
+            if (n + 1 >= size)
+                return FALSE;
+            out[n++] = *p;
+            digits += 1;
+        }
+        else if (*p != ' ' && *p != '-' && *p != '(' && *p != ')' && *p != '.' && *p != '/')
+        {
+            return FALSE;
+        }
+    }
+    out[n] = '\0';
+    return digits >= 7 && digits <= 15 ? TRUE : FALSE;
+}
+
+static void i_login_show(TelegramLogin *form, const cal_login_state_t state, const char_t *note)
+{
+    cal_login_state_t before = form->shown;
+
+    form->shown = state;
+    bstd_sprintf(form->note, sizeof(form->note), "%s", note);
+    label_text(form->info, note);
+    if (state == ekCAL_LOGIN_WAITING)
+    {
+        button_text(form->next, "Please wait...");
+        return;
+    }
+
+    button_text(form->next, state == ekCAL_LOGIN_CODE || state == ekCAL_LOGIN_PASSWORD
+                                ? "Log In" : "Next");
+    layout_show_row(form->layout, 1, state != ekCAL_LOGIN_CODE && state != ekCAL_LOGIN_PASSWORD);
+    layout_show_row(form->layout, 2, state == ekCAL_LOGIN_CODE);
+    layout_show_row(form->layout, 3, state == ekCAL_LOGIN_PASSWORD);
+    if (before != state)
+        layout_update(form->layout);
+
+    if (state == ekCAL_LOGIN_CODE)
+    {
+        edit_text(form->code, "");
+        window_focus(form->window, guicontrol(form->code));
+    }
+    else if (state == ekCAL_LOGIN_PASSWORD)
+    {
+        edit_text(form->password, "");
+        window_focus(form->window, guicontrol(form->password));
+    }
+}
+
+static void i_login_poll(TelegramLogin *form)
+{
+    cal_login_state_t state;
+    char_t note[256];
+
+    if (form->login == NULL || form->accepted == TRUE)
+        return;
+    state = cal_backend_login_state(form->login, note, sizeof(note));
+    if (state == form->shown && strcmp(note, form->note) == 0)
+        return;
+
+    i_log(form->app, note);
+    i_login_show(form, state, note);
+    if (state == ekCAL_LOGIN_READY)
+    {
+        cal_backend_login_close(&form->login);
+        form->accepted = TRUE;
+        window_stop_modal(form->window, 1);
+    }
+    else if (state == ekCAL_LOGIN_FAILED)
+    {
+        cal_backend_login_close(&form->login);
+    }
+}
+
+static void i_OnLoginNext(TelegramLogin *form, Event *e)
+{
+    unref(e);
+    if (form->accepted == TRUE || form->shown == ekCAL_LOGIN_WAITING)
+        return;
+
+    if (form->shown == ekCAL_LOGIN_CODE)
+    {
+        const char_t *text = edit_get_text(form->code);
+        char_t code[32];
+        uint32_t n = 0;
+
+        for (; text != NULL && *text != '\0' && n + 1 < sizeof(code); text += 1)
+        {
+            if (*text != ' ' && *text != '-')
+                code[n++] = *text;
+        }
+        code[n] = '\0';
+        if (cal_backend_login_send(form->login, code) == FALSE)
+            label_text(form->info, "Please enter the code Telegram sent you.");
+        else
+            i_login_show(form, ekCAL_LOGIN_WAITING, "Checking...");
+        return;
+    }
+
+    if (form->shown == ekCAL_LOGIN_PASSWORD)
+    {
+        if (cal_backend_login_send(form->login, edit_get_text(form->password)) == FALSE)
+            label_text(form->info, "Please enter your Telegram password.");
+        else
+            i_login_show(form, ekCAL_LOGIN_WAITING, "Checking...");
+        return;
+    }
+
+    if (form->fixed == FALSE
+        && i_telegram_identity(edit_get_text(form->phone), form->identity,
+                               sizeof(form->identity)) == FALSE)
+    {
+        label_text(form->info, "Please enter your number with the country code and without the first 0, like +66 81 234 5678.");
+        return;
+    }
+
+    form->started = TRUE;
+    form->login = cal_backend_login_start(form->app->backend, form->identity);
+    if (form->login == NULL)
+        i_login_show(form, ekCAL_LOGIN_FAILED, "Could not start the Telegram login.");
+    else
+        i_login_show(form, ekCAL_LOGIN_WAITING, "Contacting Telegram...");
+}
+
+static void i_OnLoginCancel(TelegramLogin *form, Event *e)
+{
+    window_stop_modal(form->window, 0);
+    unref(e);
+}
+
+static void i_save_telegram_account(App *app, const char_t *identity)
+{
+    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
+    CalAccount account;
+    char_t name[64];
+    uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
+    uint32_t i;
+
+    for (i = 0; i < count; i += 1)
+    {
+        if (i_protocol_index(accounts[i].protocol) == 1 && strcmp(accounts[i].jid, identity) == 0)
+        {
+            account = accounts[i];
+            account.password[0] = '\0';
+            if (cal_backend_account_replace(accounts[i].name, &account, TRUE,
+                                            name, sizeof(name)) == TRUE)
+                bstd_sprintf(account.name, sizeof(account.name), "%s", name);
+            i_activate_account(app, &account);
+            return;
+        }
+    }
+
+    memset(&account, 0, sizeof(account));
+    bstd_sprintf(account.name, sizeof(account.name), "%s",
+                 strchr(identity, ':') != NULL ? "Telegram bot" : identity);
+    bstd_sprintf(account.protocol, sizeof(account.protocol), "%s", "Telegram");
+    bstd_sprintf(account.jid, sizeof(account.jid), "%s", identity);
+    account.auto_connect = TRUE;
+    if (cal_backend_account_save(&account, TRUE, name, sizeof(name)) == TRUE)
+    {
+        bstd_sprintf(account.name, sizeof(account.name), "%s", name);
+        i_activate_account(app, &account);
+    }
+    else
+    {
+        i_set_status(app, "Logged in, but the account could not be saved.");
+    }
+}
+
+static bool_t i_telegram_login(App *app, Window *parent, const CalAccount *account)
+{
+    Window *window;
+    Layout *layout;
+    Layout *buttons;
+    Label *phone_label;
+    Label *code_label;
+    Label *password_label;
+    Button *cancel;
+    Panel *panel;
+    TelegramLogin form;
+
+    if (cal_backend_telegram_available() == FALSE)
+    {
+        i_set_status(app, "Telegram support is not available in this build.");
+        return FALSE;
+    }
+    if (cal_backend_telegram_configured() == FALSE)
+    {
+        i_set_status(app, "This build has no Telegram app key (telegram-app.json).");
+        return FALSE;
+    }
+
+    window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    layout = layout_create(2, 5);
+    buttons = layout_create(2, 1);
+    phone_label = i_new_label();
+    code_label = i_new_label();
+    password_label = i_new_label();
+    cancel = i_new_button();
+    panel = panel_create();
+
+    memset(&form, 0, sizeof(form));
     form.app = app;
     form.window = window;
-    form.bot_mode = bot_mode;
-    form.protocol = "Telegram";
-    form.name = name;
-    form.jid = jid;
-    form.password = password;
-    form.server = NULL;
-    form.status = status;
-    form.auto_connect = auto_connect;
-    form.identity_label = identity_label;
-    form.password_label = code_label;
-    form.server_label = NULL;
-    form.result = result;
-    form.is_new = is_new;
-    form.accepted = FALSE;
-    bstd_sprintf(form.original, sizeof(form.original), "%s",
-                 original != NULL ? original : "");
+    form.layout = layout;
+    form.info = i_new_label();
+    form.phone = i_new_edit();
+    form.code = i_new_edit();
+    form.password = i_new_edit();
+    form.next = i_new_button();
+    form.shown = ekCAL_LOGIN_IDLE;
 
-    memset(&copy, 0, sizeof(copy));
-    if (source != NULL && source->name[0] != '\0')
-        copy = *source;
-    else if (is_new == FALSE
-             && cal_backend_account_get(cal_backend_active_account(app->backend), &copy) == FALSE)
-        memset(&copy, 0, sizeof(copy));
-    bstd_sprintf(copy.protocol, sizeof(copy.protocol), "%s", "Telegram");
-    if (copy.name[0] == '\0')
-        bstd_sprintf(copy.name, sizeof(copy.name), "%s", "Telegram");
-    bstd_sprintf(name_value, sizeof(name_value), "%s", copy.name);
-    bstd_sprintf(jid_value, sizeof(jid_value), "%s", copy.jid);
-    bstd_sprintf(password_value, sizeof(password_value), "%s", copy.password);
-    i_telegram_app_credentials(app, form.api_id, sizeof(form.api_id),
-                               form.api_hash, sizeof(form.api_hash));
-
-    bstd_sprintf(title, sizeof(title), "%s",
-                 is_new == TRUE ? "Add Telegram account" : "Edit Telegram account");
-    window_title(window, title);
-    label_text(name_label, "Account name:");
-    label_text(status_label, "Status:");
-    label_text(result_label, "Result:");
-    label_multiline(result, TRUE);
-    label_width(result, 480);
-    edit_text(name, name_value);
-    edit_text(jid, jid_value);
-    edit_text(password, password_value);
-    edit_text(status, cal_backend_status_text(app->backend));
-    edit_passmode(password, TRUE);
-    button_state(bot_mode, strchr(copy.jid, ':') != NULL && strchr(copy.jid, '+') == NULL
-                               ? ekGUI_ON : ekGUI_OFF);
-    button_state(auto_connect, copy.auto_connect == TRUE ? ekGUI_ON : ekGUI_OFF);
-    edit_width(name, 480);
-    edit_width(jid, 480);
-    edit_width(password, 480);
-    edit_width(status, 480);
-    button_text(bot_mode, "Use bot token instead of phone number");
-    button_text(auto_connect, "Connect automatically on startup");
-    button_text(test, "Test Connection");
-    button_text(save, "Save");
+    window_title(window, "Log in to Telegram");
+    label_multiline(form.info, TRUE);
+    label_width(form.info, 340 * i_scale);
+    label_text(phone_label, "Phone number:");
+    label_text(code_label, "Login code:");
+    label_text(password_label, "Password:");
+    edit_width(form.phone, 340 * i_scale);
+    edit_width(form.code, 340 * i_scale);
+    edit_width(form.password, 340 * i_scale);
+    edit_phtext(form.phone, "+66 81 234 5678");
+    edit_phtext(form.code, "12345");
+    edit_passmode(form.password, TRUE);
+    if (account != NULL)
+    {
+        form.fixed = TRUE;
+        bstd_sprintf(form.identity, sizeof(form.identity), "%s", account->jid);
+        edit_text(form.phone, strchr(account->jid, ':') != NULL ? "(bot)" : account->jid);
+        edit_editable(form.phone, FALSE);
+    }
     button_text(cancel, "Cancel");
-    button_OnClick(bot_mode, listener(&form, i_OnTelegramBotChange, Account));
-    button_OnClick(test, listener(&form, i_OnTest, Account));
-    button_OnClick(save, listener(&form, i_OnAccountOk, Account));
-    button_OnClick(cancel, listener(&form, i_OnAccountCancel, Account));
-    i_update_telegram_fields(&form);
+    button_width(form.next, 130 * i_scale);
+    button_width(cancel, 90 * i_scale);
+    button_OnClick(form.next, listener(&form, i_OnLoginNext, TelegramLogin));
+    button_OnClick(cancel, listener(&form, i_OnLoginCancel, TelegramLogin));
 
-    layout_label(layout, name_label, 0, 0);
-    layout_edit(layout, name, 1, 0);
-    layout_label(layout, identity_label, 0, 1);
-    layout_edit(layout, jid, 1, 1);
-    layout_button(layout, bot_mode, 1, 2);
-    layout_label(layout, code_label, 0, 3);
-    layout_edit(layout, password, 1, 3);
-    layout_label(layout, status_label, 0, 4);
-    layout_edit(layout, status, 1, 4);
-    layout_label(layout, result_label, 0, 5);
-    layout_label(layout, result, 1, 5);
-    layout_button(layout, auto_connect, 1, 6);
-    layout_layout(layout, buttons, 1, 7);
-    layout_button(buttons, test, 0, 0);
-    layout_button(buttons, save, 1, 0);
-    layout_button(buttons, cancel, 2, 0);
-    layout_hexpand(buttons, 0);
-    layout_halign(buttons, 0, 0, ekLEFT);
+    layout_label(layout, form.info, 1, 0);
+    layout_label(layout, phone_label, 0, 1);
+    layout_edit(layout, form.phone, 1, 1);
+    layout_label(layout, code_label, 0, 2);
+    layout_edit(layout, form.code, 1, 2);
+    layout_label(layout, password_label, 0, 3);
+    layout_edit(layout, form.password, 1, 3);
+    layout_button(buttons, form.next, 0, 0);
+    layout_button(buttons, cancel, 1, 0);
     layout_hmargin(buttons, 0, 6);
-    layout_hmargin(buttons, 1, 6);
-    for (i = 0; i < 9; i += 1)
-        layout_vmargin(layout, i, 8);
+    layout_layout(layout, buttons, 1, 4);
+    layout_halign(layout, 1, 0, ekJUSTIFY);
+    layout_halign(layout, 1, 4, ekRIGHT);
+    layout_vsize(layout, 0, 64 * i_scale);
+    layout_hsize(layout, 0, 110 * i_scale);
+    layout_hmargin(layout, 0, 8);
+    layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 3, 12);
     layout_margin(layout, 14);
 
-    panel_layout(panel, i_layout_with_log(app, window, layout, 720));
+    i_login_show(&form, ekCAL_LOGIN_IDLE, account != NULL
+                     ? "Click Next to log in again."
+                     : "Enter your phone number with the country code. Telegram then sends you a code.");
+    panel_layout(panel, i_layout_with_log(app, window, layout, 460));
     window_panel(window, panel);
-    i_account_log(&form, "Telegram dialog opened.");
-    i_account_log(&form, is_new == TRUE
-                  ? "Creating a new Telegram account."
-                  : "Editing an existing Telegram account.");
-    i_account_log(&form, i_telegram_bot_mode(&form) == TRUE
-                  ? "Bot mode on: bot token login."
-                  : "Bot mode off: phone number login.");
-    i_account_log(&form, "Click Test Connection, then enter the login code.");
-    window_client_size(window, s2df(780, 480 + i_log_height(app)));
+    window_defbutton(window, form.next);
+    i_log(app, "Telegram login opened.");
+
+    app->login_form = &form;
+    window_modal(window, parent != NULL ? parent : app->window);
+    app->login_form = NULL;
+    i_release_log(app, window);
+    window_destroy(&window);
+    cal_backend_login_close(&form.login);
+
+    if (form.accepted == TRUE)
+    {
+        i_save_telegram_account(app, form.identity);
+    }
+    else
+    {
+        CalAccount active;
+
+        i_log(app, "Telegram login cancelled.");
+        if (form.started == TRUE
+            && cal_backend_account_get(cal_backend_active_account(app->backend), &active) == TRUE
+            && i_protocol_index(active.protocol) == 1
+            && strcmp(active.jid, form.identity) == 0)
+            i_activate_account(app, &active);
+    }
+    return form.accepted;
+}
+
+static void i_OnTelegramEditSave(TelegramEdit *form, Event *e)
+{
+    App *app = form->app;
+    const char_t *name = edit_get_text(form->name);
+    const char_t *active = cal_backend_active_account(app->backend);
+    bool_t was_active = active != NULL && strcmp(active, form->account.name) == 0 ? TRUE : FALSE;
+    CalAccount account = form->account;
+    char_t saved[64];
+
+    if (name != NULL && name[0] != '\0')
+        bstd_sprintf(account.name, sizeof(account.name), "%s", name);
+    account.auto_connect = button_get_state(form->auto_connect) == ekGUI_ON ? TRUE : FALSE;
+    if (cal_backend_account_replace(form->account.name, &account, FALSE,
+                                    saved, sizeof(saved)) == FALSE)
+    {
+        label_text(form->result, "Could not save the account.");
+        unref(e);
+        return;
+    }
+    bstd_sprintf(account.name, sizeof(account.name), "%s", saved);
+    if (was_active == TRUE)
+    {
+        if (strcmp(saved, form->account.name) != 0)
+            i_activate_account(app, &account);
+        else
+            cal_backend_set_auto_connect(app->backend, account.auto_connect);
+    }
+    i_log(app, "Account saved.");
+    form->accepted = TRUE;
+    window_stop_modal(form->window, 1);
+    unref(e);
+}
+
+static void i_OnTelegramEditLogin(TelegramEdit *form, Event *e)
+{
+    form->login_again = TRUE;
+    window_stop_modal(form->window, 1);
+    unref(e);
+}
+
+static void i_OnTelegramEditCancel(TelegramEdit *form, Event *e)
+{
+    window_stop_modal(form->window, 0);
+    unref(e);
+}
+
+static bool_t i_edit_telegram(App *app, Window *parent, const CalAccount *account)
+{
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(2, 4);
+    Layout *buttons = layout_create(3, 1);
+    Label *name_label = i_new_label();
+    Button *login = i_new_button();
+    Button *save = i_new_button();
+    Button *cancel = i_new_button();
+    Panel *panel = panel_create();
+    TelegramEdit form;
+
+    memset(&form, 0, sizeof(form));
+    form.app = app;
+    form.window = window;
+    form.account = *account;
+    form.name = i_new_edit();
+    form.auto_connect = i_new_check();
+    form.result = i_new_label();
+
+    window_title(window, "Edit Telegram account");
+    label_text(name_label, "Name:");
+    edit_text(form.name, account->name);
+    edit_width(form.name, 340 * i_scale);
+    button_text(form.auto_connect, "Connect automatically on startup");
+    button_state(form.auto_connect, account->auto_connect == TRUE ? ekGUI_ON : ekGUI_OFF);
+    label_text(form.result, "");
+    button_text(login, "Log In Again...");
+    button_text(save, "Save");
+    button_text(cancel, "Cancel");
+    button_OnClick(login, listener(&form, i_OnTelegramEditLogin, TelegramEdit));
+    button_OnClick(save, listener(&form, i_OnTelegramEditSave, TelegramEdit));
+    button_OnClick(cancel, listener(&form, i_OnTelegramEditCancel, TelegramEdit));
+
+    layout_label(layout, name_label, 0, 0);
+    layout_edit(layout, form.name, 1, 0);
+    layout_button(layout, form.auto_connect, 1, 1);
+    layout_label(layout, form.result, 1, 2);
+    layout_halign(layout, 1, 2, ekJUSTIFY);
+    layout_button(buttons, login, 0, 0);
+    layout_button(buttons, save, 1, 0);
+    layout_button(buttons, cancel, 2, 0);
+    layout_hmargin(buttons, 0, 6);
+    layout_hmargin(buttons, 1, 6);
+    layout_layout(layout, buttons, 1, 3);
+    layout_hmargin(layout, 0, 8);
+    layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 1, 8);
+    layout_vmargin(layout, 2, 8);
+    layout_margin(layout, 14);
+
+    panel_layout(panel, i_layout_with_log(app, window, layout, 420));
+    window_panel(window, panel);
     window_defbutton(window, save);
     window_modal(window, parent != NULL ? parent : app->window);
     i_release_log(app, window);
     window_destroy(&window);
 
+    if (form.login_again == TRUE)
+        return i_telegram_login(app, parent, &form.account);
     return form.accepted;
+}
+
+static void i_OnProtocolChoice(ProtocolForm *form, Event *e)
+{
+    const Button *sender = event_sender(e, Button);
+
+    if (sender == form->telegram)
+        form->protocol = "Telegram";
+    else if (sender == form->xmpp)
+        form->protocol = "XMPP";
+    window_stop_modal(form->window, 1);
+    unref(e);
+}
+
+static bool_t i_add_account(App *app, Window *parent)
+{
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(2, 4);
+    Label *question = i_new_label();
+    Label *telegram_text = i_new_label();
+    Label *xmpp_text = i_new_label();
+    Button *telegram = i_new_button();
+    Button *xmpp = i_new_button();
+    Button *cancel = i_new_button();
+    Panel *panel = panel_create();
+    ProtocolForm form;
+    bool_t added = FALSE;
+
+    form.window = window;
+    form.telegram = telegram;
+    form.xmpp = xmpp;
+    form.protocol = NULL;
+
+    window_title(window, "Add account");
+    label_text(question, "Add:");
+    label_text(telegram_text, "Log in with your phone number");
+    label_text(xmpp_text, "Log in with your chat address, like name@server.com");
+    button_text(telegram, "Telegram");
+    button_text(xmpp, "XMPP");
+    button_text(cancel, "Cancel");
+    button_width(telegram, 110 * i_scale);
+    button_width(xmpp, 110 * i_scale);
+    button_OnClick(telegram, listener(&form, i_OnProtocolChoice, ProtocolForm));
+    button_OnClick(xmpp, listener(&form, i_OnProtocolChoice, ProtocolForm));
+    button_OnClick(cancel, listener(&form, i_OnProtocolChoice, ProtocolForm));
+
+    layout_label(layout, question, 0, 0);
+    layout_button(layout, telegram, 0, 1);
+    layout_label(layout, telegram_text, 1, 1);
+    layout_button(layout, xmpp, 0, 2);
+    layout_label(layout, xmpp_text, 1, 2);
+    layout_button(layout, cancel, 1, 3);
+    layout_halign(layout, 1, 3, ekRIGHT);
+    layout_hmargin(layout, 0, 10);
+    layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 1, 8);
+    layout_vmargin(layout, 2, 14);
+    layout_margin(layout, 14);
+
+    panel_layout(panel, i_layout_with_log(app, window, layout, 440));
+    window_panel(window, panel);
+    window_modal(window, parent);
+    i_release_log(app, window);
+    window_destroy(&window);
+
+    if (form.protocol != NULL)
+    {
+        if (i_protocol_index(form.protocol) == 1)
+            added = i_telegram_login(app, parent, NULL);
+        else
+            added = i_open_xmpp_form(app, parent, NULL, "", TRUE);
+    }
+    if (added == TRUE)
+    {
+        i_rebuild_rows(app);
+        i_refresh_table(app);
+        i_refresh_accounts_menu(app);
+    }
+    return added;
+}
+
+static void i_OnAddAccount(App *app, Event *e)
+{
+    i_add_account(app, app->window);
+    unref(e);
 }
 
 static void i_manager_refresh(AccountManager *form)
@@ -1528,39 +2259,8 @@ static void i_manager_focus_row(AccountManager *form, const uint32_t row)
 static void i_manager_activate(AccountManager *form, const uint32_t row)
 {
     CalAccount account = form->accounts[row];
-    App *app = form->app;
 
-    if (cal_backend_select_account(app->backend, account.name) == TRUE)
-    {
-        i_rebuild_rows(app);
-        if (account.jid[0] != '\0'
-            && (i_protocol_index(account.protocol) == 1 || account.password[0] != '\0'))
-        {
-            if (cal_backend_connect(app->backend, account.protocol, account.jid,
-                                    account.password, account.server,
-                                    NULL, NULL) == TRUE)
-            {
-                char_t text[96];
-
-                bstd_sprintf(text, sizeof(text), "Connecting to %s",
-                             i_protocol_name(account.protocol));
-                i_set_status(app, text);
-            }
-            else
-            {
-                i_set_status(app, cal_backend_connection_text(app->backend));
-            }
-        }
-        else
-        {
-            i_set_status(app, "Account needs an identity and password.");
-        }
-    }
-    else
-    {
-        i_set_status(app, "Could not select account.");
-    }
-
+    i_activate_account(form->app, &account);
     i_manager_refresh(form);
 }
 
@@ -1661,16 +2361,9 @@ static void i_OnManagerRowClick(AccountManager *form, Event *e)
     unref(e);
 }
 
-static void i_OnManagerAddXmpp(AccountManager *form, Event *e)
+static void i_OnManagerAdd(AccountManager *form, Event *e)
 {
-    if (i_open_xmpp_form(form->app, form->window, NULL, "", TRUE) == TRUE)
-        i_manager_refresh(form);
-    unref(e);
-}
-
-static void i_OnManagerAddTelegram(AccountManager *form, Event *e)
-{
-    if (i_open_telegram_form(form->app, form->window, NULL, "", TRUE) == TRUE)
+    if (i_add_account(form->app, form->window) == TRUE)
         i_manager_refresh(form);
     unref(e);
 }
@@ -1690,8 +2383,7 @@ static void i_OnManagerEdit(AccountManager *form, Event *e)
 
         i_manager_focus_row(form, row);
         if (i_protocol_index(account->protocol) == 1)
-            accepted = i_open_telegram_form(form->app, form->window, account,
-                                            account->name, FALSE);
+            accepted = i_edit_telegram(form->app, form->window, account);
         else
             accepted = i_open_xmpp_form(form->app, form->window, account,
                                         account->name, FALSE);
@@ -1761,14 +2453,13 @@ static void i_OnManageAccounts(App *app, Event *e)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(4, 3);
-    Layout *footer = layout_create(5, 1);
-    TableView *table = tableview_create();
-    Label *status = label_create();
-    Button *add_xmpp = button_push();
-    Button *add_telegram = button_push();
-    Button *edit = button_push();
-    Button *delete_button = button_push();
-    Button *close = button_push();
+    Layout *footer = layout_create(4, 1);
+    TableView *table = i_new_table();
+    Label *status = i_new_label();
+    Button *add = i_new_button();
+    Button *edit = i_new_button();
+    Button *delete_button = i_new_button();
+    Button *close = i_new_button();
     Panel *panel = panel_create();
     AccountManager form;
 
@@ -1785,45 +2476,42 @@ static void i_OnManageAccounts(App *app, Event *e)
     tableview_OnData(table, listener(&form, i_OnManagerTableData, AccountManager));
     tableview_OnSelect(table, listener(&form, i_OnManagerSelect, AccountManager));
     tableview_OnRowClick(table, listener(&form, i_OnManagerRowClick, AccountManager));
-    tableview_row_height(table, 26);
+    tableview_row_height(table, 26 * i_scale);
     tableview_header_resizable(table, TRUE);
     tableview_header_clickable(table, FALSE);
     tableview_multisel(table, FALSE, FALSE);
     tableview_add_column_text(table);
     tableview_header_title(table, 0, "Account");
-    tableview_column_width(table, 0, 140);
-    tableview_column_limits(table, 0, 80, 300);
+    tableview_column_width(table, 0, 140 * i_scale);
+    tableview_column_limits(table, 0, 80 * i_scale, 300 * i_scale);
     tableview_add_column_text(table);
     tableview_header_title(table, 1, "Protocol");
-    tableview_column_width(table, 1, 90);
-    tableview_column_limits(table, 1, 80, 180);
+    tableview_column_width(table, 1, 90 * i_scale);
+    tableview_column_limits(table, 1, 80 * i_scale, 180 * i_scale);
     tableview_add_column_text(table);
-    tableview_header_title(table, 2, "JID / identity");
-    tableview_column_width(table, 2, 220);
-    tableview_column_limits(table, 2, 120, 400);
+    tableview_header_title(table, 2, "Address");
+    tableview_column_width(table, 2, 220 * i_scale);
+    tableview_column_limits(table, 2, 120 * i_scale, 400 * i_scale);
     tableview_add_column_text(table);
     tableview_header_title(table, 3, "Server");
-    tableview_column_width(table, 3, 160);
-    tableview_column_limits(table, 3, 100, 360);
+    tableview_column_width(table, 3, 160 * i_scale);
+    tableview_column_limits(table, 3, 100 * i_scale, 360 * i_scale);
     tableview_add_column_text(table);
     tableview_header_title(table, 4, "Auto-connect");
-    tableview_column_width(table, 4, 120);
-    tableview_column_limits(table, 4, 90, 180);
-    tableview_size(table, s2df(750, 220));
+    tableview_column_width(table, 4, 120 * i_scale);
+    tableview_column_limits(table, 4, 90 * i_scale, 180 * i_scale);
+    tableview_size(table, s2df(750 * i_scale, 220 * i_scale));
 
     label_text(status, "");
-    button_text(add_xmpp, "Add XMPP");
-    button_text(add_telegram, "Add Telegram");
+    button_text(add, "Add Account...");
     button_text(edit, "Edit");
     button_text(delete_button, "Delete");
     button_text(close, "Close");
-    button_width(add_xmpp, 110);
-    button_width(add_telegram, 120);
-    button_width(edit, 90);
-    button_width(delete_button, 90);
-    button_width(close, 90);
-    button_OnClick(add_xmpp, listener(&form, i_OnManagerAddXmpp, AccountManager));
-    button_OnClick(add_telegram, listener(&form, i_OnManagerAddTelegram, AccountManager));
+    button_width(add, 130 * i_scale);
+    button_width(edit, 90 * i_scale);
+    button_width(delete_button, 90 * i_scale);
+    button_width(close, 90 * i_scale);
+    button_OnClick(add, listener(&form, i_OnManagerAdd, AccountManager));
     button_OnClick(edit, listener(&form, i_OnManagerEdit, AccountManager));
     button_OnClick(delete_button, listener(&form, i_OnManagerDelete, AccountManager));
     button_OnClick(close, listener(&form, i_OnManagerClose, AccountManager));
@@ -1831,26 +2519,25 @@ static void i_OnManageAccounts(App *app, Event *e)
     layout_tableview(layout, table, 0, 0);
     layout_label(layout, status, 0, 1);
     layout_layout(layout, footer, 0, 2);
-    layout_button(footer, add_xmpp, 0, 0);
-    layout_button(footer, add_telegram, 1, 0);
-    layout_button(footer, edit, 2, 0);
-    layout_button(footer, delete_button, 3, 0);
-    layout_button(footer, close, 4, 0);
+    layout_button(footer, add, 0, 0);
+    layout_button(footer, edit, 1, 0);
+    layout_button(footer, delete_button, 2, 0);
+    layout_button(footer, close, 3, 0);
     layout_hexpand(layout, 0);
     layout_vexpand(layout, 0);
     layout_hexpand(footer, 0);
-    layout_halign(footer, 4, 0, ekRIGHT);
+    layout_halign(footer, 0, 0, ekLEFT);
+    layout_halign(footer, 3, 0, ekRIGHT);
+    layout_hmargin(footer, 0, 6);
     layout_hmargin(footer, 1, 6);
     layout_hmargin(footer, 2, 6);
-    layout_hmargin(footer, 3, 6);
-    layout_hmargin(footer, 4, 6);
     layout_vmargin(layout, 0, 8);
     layout_vmargin(layout, 1, 8);
     layout_margin(layout, 14);
 
     panel_layout(panel, i_layout_with_log(app, window, layout, 750));
     window_panel(window, panel);
-    window_client_size(window, s2df(830, 360 + i_log_height(app)));
+    i_window_size(window, 830, 360 + i_log_height(app));
     window_defbutton(window, close);
     window_hotkey(window, ekKEY_SUPR, 0, listener(&form, i_OnManagerDelete, AccountManager));
     window_hotkey(window, ekKEY_BACK, 0, listener(&form, i_OnManagerDelete, AccountManager));
@@ -1859,6 +2546,10 @@ static void i_OnManageAccounts(App *app, Event *e)
     window_modal(window, app->window);
     i_release_log(app, window);
     window_destroy(&window);
+    i_rebuild_rows(app);
+    i_refresh_table(app);
+    i_refresh_accounts_menu(app);
+    i_show_status(app, app->status_note);
 
     unref(e);
 }
@@ -1887,12 +2578,12 @@ static void i_OnAddBuddy(App *app, Event *e)
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(2, 4);
     Layout *buttons = layout_create(2, 1);
-    Label *name_label = label_create();
-    Label *handle_label = label_create();
-    Edit *name = edit_create();
-    Edit *handle = edit_create();
-    Button *ok = button_push();
-    Button *cancel = button_push();
+    Label *name_label = i_new_label();
+    Label *handle_label = i_new_label();
+    Edit *name = i_new_edit();
+    Edit *handle = i_new_edit();
+    Button *ok = i_new_button();
+    Button *cancel = i_new_button();
     Panel *panel = panel_create();
     BuddyForm form;
 
@@ -1907,8 +2598,8 @@ static void i_OnAddBuddy(App *app, Event *e)
     label_text(handle_label, "Address:");
     edit_phtext(name, "Buddy name");
     edit_phtext(handle, "user@example.org");
-    edit_width(name, 300);
-    edit_width(handle, 300);
+    edit_width(name, 300 * i_scale);
+    edit_width(handle, 300 * i_scale);
 
     button_text(ok, "Add");
     button_text(cancel, "Cancel");
@@ -1943,24 +2634,80 @@ static void i_OnAddBuddy(App *app, Event *e)
     unref(e);
 }
 
-static void i_OnShowLog(SettingsForm *form, Event *e)
+static bool_t i_set_show_log(App *app, const bool_t show)
 {
-    App *app = form->app;
+    bool_t saved;
     uint32_t i;
 
-    app->show_log = button_get_state(form->show_log) == ekGUI_ON ? TRUE : FALSE;
-    label_text(form->result, cal_settings_set_show_log(app->show_log) == TRUE
-                                 ? "Saved." : "Could not save the settings.");
-    i_log(app, app->show_log == TRUE ? "Log shown." : "Log hidden.");
+    app->show_log = show;
+    saved = cal_settings_set_show_log(show);
+    menuitem_state(app->show_log_item, show == TRUE ? ekGUI_ON : ekGUI_OFF);
+    i_log(app, show == TRUE ? "Log shown." : "Log hidden.");
 
     for (i = 0; i < CAL_MAX_LOG_PANES; i += 1)
     {
         if (app->panes[i].view != NULL)
         {
-            layout_show_row(app->panes[i].outer, 1, app->show_log);
+            layout_show_row(app->panes[i].outer, 1, show);
             layout_update(app->panes[i].outer);
         }
     }
+    return saved;
+}
+
+static void i_list_fonts(App *app)
+{
+    uint32_t i;
+
+    if (app->list_font != NULL)
+        font_destroy(&app->list_font);
+    if (app->list_small != NULL)
+        font_destroy(&app->list_small);
+    app->list_font = i_large_font();
+    app->list_small = font_system((font_regular_size() - 1) * i_scale, 0);
+    for (i = 0; i < PHIRAP_MAX_BUDDIES; i += 1)
+    {
+        if (app->photos[i].image != NULL)
+            image_destroy(&app->photos[i].image);
+        app->photos[i].version = 0;
+    }
+}
+
+static void i_OnTextSize(SettingsForm *form, Event *e)
+{
+    uint32_t size = popup_get_selected(form->text_size);
+
+    if (size < 4 && size != cal_settings_text_size())
+    {
+        if (cal_settings_set_text_size(size) == TRUE)
+        {
+            i_set_text_size(size);
+            i_list_fonts(form->app);
+            i_refresh_table(form->app);
+            label_text(form->result, "Saved. Restart Phirap to see the size everywhere.");
+            i_log(form->app, "Text size changed.");
+        }
+        else
+        {
+            label_text(form->result, "Could not save the settings.");
+        }
+    }
+    unref(e);
+}
+
+static void i_OnShowLog(SettingsForm *form, Event *e)
+{
+    bool_t show = button_get_state(form->show_log) == ekGUI_ON ? TRUE : FALSE;
+
+    label_text(form->result, i_set_show_log(form->app, show) == TRUE
+                                 ? "Saved." : "Could not save the settings.");
+    unref(e);
+}
+
+static void i_OnShowLogItem(App *app, Event *e)
+{
+    if (i_set_show_log(app, app->show_log == TRUE ? FALSE : TRUE) == FALSE)
+        i_set_status(app, "Could not save the settings.");
     unref(e);
 }
 
@@ -1973,34 +2720,51 @@ static void i_OnSettingsClose(SettingsForm *form, Event *e)
 static void i_OnSettings(App *app, Event *e)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
-    Layout *layout = layout_create(1, 3);
-    Button *show_log = button_check();
-    Label *result = label_create();
-    Button *close = button_push();
+    Layout *layout = layout_create(1, 4);
+    Layout *size_row = layout_create(2, 1);
+    Label *size_label = i_new_label();
+    PopUp *text_size = popup_create();
+    Button *show_log = i_new_check();
+    Label *result = i_new_label();
+    Button *close = i_new_button();
     Panel *panel = panel_create();
     SettingsForm form;
 
     form.app = app;
     form.window = window;
     form.show_log = show_log;
+    form.text_size = text_size;
     form.result = result;
 
     window_title(window, "Settings");
     button_text(show_log, "Show the log at the bottom of every window");
     button_state(show_log, app->show_log == TRUE ? ekGUI_ON : ekGUI_OFF);
     button_OnClick(show_log, listener(&form, i_OnShowLog, SettingsForm));
+    label_text(size_label, "Text size:");
+    popup_add_elem(text_size, "Normal", NULL);
+    popup_add_elem(text_size, "Large", NULL);
+    popup_add_elem(text_size, "Very large", NULL);
+    popup_add_elem(text_size, "Huge", NULL);
+    popup_selected(text_size, cal_settings_text_size());
+    popup_OnSelect(text_size, listener(&form, i_OnTextSize, SettingsForm));
     label_text(result, "");
     button_text(close, "Close");
     button_OnClick(close, listener(&form, i_OnSettingsClose, SettingsForm));
 
-    layout_button(layout, show_log, 0, 0);
-    layout_label(layout, result, 0, 1);
-    layout_button(layout, close, 0, 2);
-    layout_halign(layout, 0, 1, ekJUSTIFY);
-    layout_halign(layout, 0, 2, ekRIGHT);
-    layout_hsize(layout, 0, 440);
+    layout_label(size_row, size_label, 0, 0);
+    layout_popup(size_row, text_size, 1, 0);
+    layout_hmargin(size_row, 0, 8);
+    layout_hexpand(size_row, 1);
+    layout_layout(layout, size_row, 0, 0);
+    layout_button(layout, show_log, 0, 1);
+    layout_label(layout, result, 0, 2);
+    layout_button(layout, close, 0, 3);
+    layout_halign(layout, 0, 2, ekJUSTIFY);
+    layout_halign(layout, 0, 3, ekRIGHT);
+    layout_hsize(layout, 0, 440 * i_scale);
     layout_vmargin(layout, 0, 8);
     layout_vmargin(layout, 1, 8);
+    layout_vmargin(layout, 2, 8);
     layout_margin(layout, 14);
 
     panel_layout(panel, i_layout_with_log(app, window, layout, 440));
@@ -2012,42 +2776,22 @@ static void i_OnSettings(App *app, Event *e)
     unref(e);
 }
 
-static void i_OnAvailable(App *app, Event *e)
+static void i_OnStatusPopup(App *app, Event *e)
 {
-    i_apply_status(app, ekCAL_AVAILABLE, "Available");
+    static const char_t *names[] = {"Available", "Away", "Busy", "Offline"};
+    uint32_t index = popup_get_selected(app->status_popup);
+
+    if (index < 4 && index != (uint32_t)cal_backend_status(app->backend))
+        i_apply_status(app, (cal_status_t)index, names[index]);
     unref(e);
 }
 
-static void i_OnAway(App *app, Event *e)
+static void i_OnShowOffline(App *app, Event *e)
 {
-    i_apply_status(app, ekCAL_AWAY, "Away");
-    unref(e);
-}
-
-static void i_OnBusy(App *app, Event *e)
-{
-    i_apply_status(app, ekCAL_BUSY, "Busy");
-    unref(e);
-}
-
-static void i_OnOffline(App *app, Event *e)
-{
-    i_apply_status(app, ekCAL_OFFLINE, "Offline");
-    unref(e);
-}
-
-static void i_OnShowAll(App *app, Event *e)
-{
-    app->show_offline = TRUE;
+    app->show_offline = app->show_offline == TRUE ? FALSE : TRUE;
+    menuitem_state(app->offline_item, app->show_offline == TRUE ? ekGUI_ON : ekGUI_OFF);
     i_rebuild_rows(app);
-    i_refresh_table(app);
-    unref(e);
-}
-
-static void i_OnOnlineOnly(App *app, Event *e)
-{
-    app->show_offline = FALSE;
-    i_rebuild_rows(app);
+    app->selected = CAL_NO_ROW;
     i_refresh_table(app);
     unref(e);
 }
@@ -2062,9 +2806,9 @@ static void i_OnAbout(App *app, Event *e)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(1, 3);
-    Label *title = label_create();
-    Label *text = label_create();
-    Button *ok = button_push();
+    Label *title = i_new_label();
+    Label *text = i_new_label();
+    Button *ok = i_new_button();
     Panel *panel = panel_create();
     About about;
 
@@ -2103,74 +2847,78 @@ static void i_OnClose(App *app, Event *e)
 static void i_build_menu(App *app)
 {
     Menu *menu = menu_create();
-    MenuItem *contacts = menuitem_create();
-    Menu *contacts_sub = menu_create();
+    MenuItem *buddies = menuitem_create();
+    Menu *buddies_sub = menu_create();
     MenuItem *new_message = menuitem_create();
     MenuItem *add_buddy = menuitem_create();
-    MenuItem *online_only = menuitem_create();
-    MenuItem *show_all = menuitem_create();
     MenuItem *accounts = menuitem_create();
     Menu *accounts_sub = menu_create();
-    MenuItem *account_item = menuitem_create();
-    MenuItem *status = menuitem_create();
-    Menu *status_sub = menu_create();
-    MenuItem *available = menuitem_create();
-    MenuItem *away = menuitem_create();
-    MenuItem *busy = menuitem_create();
-    MenuItem *offline = menuitem_create();
+    MenuItem *add_account = menuitem_create();
+    MenuItem *manage_accounts = menuitem_create();
+    MenuItem *tools = menuitem_create();
+    Menu *tools_sub = menu_create();
     MenuItem *settings = menuitem_create();
-    Menu *settings_sub = menu_create();
-    MenuItem *settings_item = menuitem_create();
     MenuItem *help = menuitem_create();
     Menu *help_sub = menu_create();
     MenuItem *about = menuitem_create();
+    uint32_t i;
 
-    menuitem_text(contacts, "Contacts");
+    app->offline_item = menuitem_create();
+    app->show_log_item = menuitem_create();
+
+    menuitem_text(buddies, "Buddies");
     menuitem_text(new_message, "New Message...");
     menuitem_text(add_buddy, "Add Buddy...");
-    menuitem_text(online_only, "Show Online Only");
-    menuitem_text(show_all, "Show All Buddies");
+    menuitem_text(app->offline_item, "Show Offline Buddies");
+    menuitem_state(app->offline_item, app->show_offline == TRUE ? ekGUI_ON : ekGUI_OFF);
     menuitem_OnClick(new_message, listener(app, i_OnMessage, App));
     menuitem_OnClick(add_buddy, listener(app, i_OnAddBuddy, App));
-    menuitem_OnClick(online_only, listener(app, i_OnOnlineOnly, App));
-    menuitem_OnClick(show_all, listener(app, i_OnShowAll, App));
-    menu_add_item(contacts_sub, new_message);
-    menu_add_item(contacts_sub, add_buddy);
-    menu_add_item(contacts_sub, menuitem_separator());
-    menu_add_item(contacts_sub, online_only);
-    menu_add_item(contacts_sub, show_all);
-    menuitem_submenu(contacts, &contacts_sub);
-    menu_add_item(menu, contacts);
+    menuitem_OnClick(app->offline_item, listener(app, i_OnShowOffline, App));
+    menu_add_item(buddies_sub, new_message);
+    menu_add_item(buddies_sub, add_buddy);
+    menu_add_item(buddies_sub, menuitem_separator());
+    menu_add_item(buddies_sub, app->offline_item);
+#if !defined(__APPLE__)
+    {
+        MenuItem *quit = menuitem_create();
+        menuitem_text(quit, "Quit");
+        menuitem_OnClick(quit, listener(app, i_OnClose, App));
+        menu_add_item(buddies_sub, menuitem_separator());
+        menu_add_item(buddies_sub, quit);
+    }
+#endif
+    menuitem_submenu(buddies, &buddies_sub);
+    menu_add_item(menu, buddies);
 
     menuitem_text(accounts, "Accounts");
-    menuitem_text(account_item, "Manage account");
-    menuitem_OnClick(account_item, listener(app, i_OnManageAccounts, App));
-    menu_add_item(accounts_sub, account_item);
-
-    menuitem_text(status, "Status");
-    menuitem_text(available, "Available");
-    menuitem_text(away, "Away");
-    menuitem_text(busy, "Busy");
-    menuitem_text(offline, "Offline");
-    menuitem_OnClick(available, listener(app, i_OnAvailable, App));
-    menuitem_OnClick(away, listener(app, i_OnAway, App));
-    menuitem_OnClick(busy, listener(app, i_OnBusy, App));
-    menuitem_OnClick(offline, listener(app, i_OnOffline, App));
-    menu_add_item(status_sub, available);
-    menu_add_item(status_sub, away);
-    menu_add_item(status_sub, busy);
-    menu_add_item(status_sub, offline);
-    menuitem_submenu(status, &status_sub);
+    for (i = 0; i < PHIRAP_MAX_ACCOUNTS; i += 1)
+    {
+        app->account_items[i] = menuitem_create();
+        menuitem_text(app->account_items[i], "");
+        menuitem_OnClick(app->account_items[i], listener(app, i_OnAccountItem, App));
+        menu_add_item(accounts_sub, app->account_items[i]);
+    }
+    menuitem_text(add_account, "Add Account...");
+    menuitem_text(manage_accounts, "Manage Accounts...");
+    menuitem_OnClick(add_account, listener(app, i_OnAddAccount, App));
+    menuitem_OnClick(manage_accounts, listener(app, i_OnManageAccounts, App));
+    menu_add_item(accounts_sub, menuitem_separator());
+    menu_add_item(accounts_sub, add_account);
+    menu_add_item(accounts_sub, manage_accounts);
     menuitem_submenu(accounts, &accounts_sub);
     menu_add_item(menu, accounts);
-    menu_add_item(menu, status);
+    i_refresh_accounts_menu(app);
 
-    menuitem_text(settings, "Settings");
-    menuitem_text(settings_item, "Settings...");
-    menuitem_OnClick(settings_item, listener(app, i_OnSettings, App));
-    menu_add_item(settings_sub, settings_item);
-    menuitem_submenu(settings, &settings_sub);
-    menu_add_item(menu, settings);
+    menuitem_text(tools, "Tools");
+    menuitem_text(settings, "Settings...");
+    menuitem_text(app->show_log_item, "Show Log");
+    menuitem_state(app->show_log_item, app->show_log == TRUE ? ekGUI_ON : ekGUI_OFF);
+    menuitem_OnClick(settings, listener(app, i_OnSettings, App));
+    menuitem_OnClick(app->show_log_item, listener(app, i_OnShowLogItem, App));
+    menu_add_item(tools_sub, settings);
+    menu_add_item(tools_sub, app->show_log_item);
+    menuitem_submenu(tools, &tools_sub);
+    menu_add_item(menu, tools);
 
     menuitem_text(help, "Help");
     menuitem_text(about, "About Phirap");
@@ -2178,15 +2926,6 @@ static void i_build_menu(App *app)
     menu_add_item(help_sub, about);
     menuitem_submenu(help, &help_sub);
     menu_add_item(menu, help);
-
-#if !defined(__APPLE__)
-    {
-        MenuItem *quit = menuitem_create();
-        menuitem_text(quit, "Quit");
-        menuitem_OnClick(quit, listener(app, i_OnClose, App));
-        menu_add_item(menu, quit);
-    }
-#endif
 
 #if defined(__APPLE__)
     {
@@ -2214,11 +2953,13 @@ static void i_build_menu(App *app)
 App *phirap_create(void)
 {
     App *app = heap_new0(App);
-    Layout *layout = layout_create(1, 3);
-    Layout *toolbar = layout_create(5, 1);
-    Label *filter_label = label_create();
+    Layout *layout = layout_create(1, 4);
+    Layout *toolbar = layout_create(2, 1);
+    Button *add;
     Panel *panel;
 
+    i_set_text_size(cal_settings_text_size());
+    add = i_new_button();
     app->backend = cal_backend_create();
     app->show_offline = TRUE;
     cal_backend_restore(app->backend);
@@ -2230,56 +2971,43 @@ App *phirap_create(void)
               ? "Telegram support: available." : "Telegram support: not in this build.");
 
     app->window = window_create(ekWINDOW_STDRES);
-    app->table = tableview_create();
-    app->filter = edit_create();
-    app->status = label_create();
-    app->message = button_push();
-    app->add = button_push();
+    app->list = view_custom(TRUE, TRUE);
+    app->selected = CAL_NO_ROW;
+    app->hover = CAL_NO_ROW;
+    i_list_fonts(app);
+    app->filter = i_new_edit();
+    app->status = i_new_label();
+    app->status_popup = popup_create();
 
     window_title(app->window, "Phirap Messenger");
     window_origin(app->window, v2df(180, 140));
     window_OnClose(app->window, listener(app, i_OnClose, App));
 
-    button_text(app->message, "Message");
-    button_width(app->message, 90);
-    button_OnClick(app->message, listener(app, i_OnMessage, App));
-    button_text(app->add, "Add Buddy");
-    button_width(app->add, 100);
-    button_OnClick(app->add, listener(app, i_OnAddBuddy, App));
+    button_text(add, "+");
+    button_width(add, 32 * i_scale);
+    button_tooltip(add, "Add a buddy");
+    button_OnClick(add, listener(app, i_OnAddBuddy, App));
+    popup_add_elem(app->status_popup, "● Available", NULL);
+    popup_add_elem(app->status_popup, "◐ Away", NULL);
+    popup_add_elem(app->status_popup, "⊖ Busy", NULL);
+    popup_add_elem(app->status_popup, "○ Offline", NULL);
+    popup_selected(app->status_popup, (uint32_t)cal_backend_status(app->backend));
+    popup_OnSelect(app->status_popup, listener(app, i_OnStatusPopup, App));
 
-    label_text(filter_label, "Find:");
-    edit_phtext(app->filter, "Search buddies");
-    edit_width(app->filter, 220);
+    edit_phtext(app->filter, "Find a buddy...");
+    edit_width(app->filter, 270 * i_scale);
     edit_OnChange(app->filter, listener(app, i_OnFilterChange, App));
 
-    tableview_OnData(app->table, listener(app, i_OnTableData, App));
-    tableview_OnRowClick(app->table, listener(app, i_OnRowClick, App));
-    tableview_row_height(app->table, 26);
-    tableview_header_resizable(app->table, TRUE);
-    tableview_header_clickable(app->table, FALSE);
-    tableview_multisel(app->table, FALSE, FALSE);
-
-    tableview_add_column_text(app->table);
-    tableview_header_title(app->table, 0, "");
-    tableview_column_width(app->table, 0, 42);
-    tableview_column_limits(app->table, 0, 42, 42);
-
-    tableview_add_column_text(app->table);
-    tableview_header_title(app->table, 1, "Buddy");
-    tableview_column_width(app->table, 1, 220);
-    tableview_column_limits(app->table, 1, 120, 400);
-
-    tableview_add_column_text(app->table);
-    tableview_header_title(app->table, 2, "Address");
-    tableview_column_width(app->table, 2, 220);
-    tableview_column_limits(app->table, 2, 120, 400);
-
-    tableview_add_column_text(app->table);
-    tableview_header_title(app->table, 3, "Status");
-    tableview_column_width(app->table, 3, 260);
-    tableview_column_limits(app->table, 3, 120, 500);
+    view_OnDraw(app->list, listener(app, i_OnListDraw, App));
+    view_OnMove(app->list, listener(app, i_OnListMove, App));
+    view_OnExit(app->list, listener(app, i_OnListExit, App));
+    view_OnClick(app->list, listener(app, i_OnListClick, App));
+    view_OnKeyDown(app->list, listener(app, i_OnListKey, App));
+    view_size(app->list, s2df(310 * i_scale, 260 * i_scale));
+    view_scroll_visible(app->list, FALSE, TRUE);
 
     label_multiline(app->status, TRUE);
+    label_width(app->status, 310 * i_scale);
     i_rebuild_rows(app);
 
     {
@@ -2316,29 +3044,31 @@ App *phirap_create(void)
         }
     }
 
-    layout_button(toolbar, app->message, 0, 0);
-    layout_button(toolbar, app->add, 1, 0);
-    layout_label(toolbar, filter_label, 2, 0);
-    layout_edit(toolbar, app->filter, 3, 0);
-    layout_hexpand(toolbar, 4);
-    layout_hmargin(toolbar, 1, 8);
-    layout_hmargin(toolbar, 2, 14);
-    layout_hmargin(toolbar, 3, 8);
+    layout_edit(toolbar, app->filter, 0, 0);
+    layout_button(toolbar, add, 1, 0);
+    layout_hexpand(toolbar, 0);
+    layout_hmargin(toolbar, 0, 6);
 
     layout_layout(layout, toolbar, 0, 0);
-    layout_tableview(layout, app->table, 0, 1);
-    layout_label(layout, app->status, 0, 2);
+    layout_view(layout, app->list, 0, 1);
+    layout_popup(layout, app->status_popup, 0, 2);
+    layout_label(layout, app->status, 0, 3);
+    layout_halign(layout, 0, 2, ekJUSTIFY);
+    layout_halign(layout, 0, 3, ekJUSTIFY);
     layout_vexpand(layout, 1);
+    layout_vsize(layout, 3, 40 * i_scale);
     layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 1, 8);
     layout_vmargin(layout, 2, 6);
     layout_margin(layout, 10);
 
     panel = panel_create();
-    panel_layout(panel, i_layout_with_log(app, app->window, layout, 760));
+    panel_layout(panel, i_layout_with_log(app, app->window, layout, 310));
     window_panel(app->window, panel);
-    window_client_size(app->window, s2df(880, 620));
+    i_window_size(app->window, 340, 560 + i_log_height(app));
     window_hotkey(app->window, ekKEY_N, ekMKEY_COMMAND, listener(app, i_OnMessage, App));
     i_build_menu(app);
+    i_refresh_table(app);
     window_show(app->window);
 
     return app;
@@ -2365,6 +3095,15 @@ void phirap_destroy(App **app)
         free((*app)->rows);
 
     window_destroy(&(*app)->window);
+    for (i = 0; i < PHIRAP_MAX_BUDDIES; i += 1)
+    {
+        if ((*app)->photos[i].image != NULL)
+            image_destroy(&(*app)->photos[i].image);
+    }
+    if (i_ui_font != NULL)
+        font_destroy(&i_ui_font);
+    font_destroy(&(*app)->list_font);
+    font_destroy(&(*app)->list_small);
     cal_backend_store((*app)->backend);
     cal_backend_destroy(&(*app)->backend);
     heap_delete(app, App);
@@ -2374,18 +3113,14 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
 {
     CalEvent event;
     uint32_t i;
+    bool_t changed = FALSE;
+
+    if (app->login_form != NULL)
+        i_login_poll(app->login_form);
 
     while (cal_backend_poll(app->backend, &event) == TRUE)
     {
-        i_rebuild_rows(app);
-        i_refresh_table(app);
-        for (i = 0; i < CAL_MAX_CHATS; i += 1)
-        {
-            if (app->chats[i] != NULL)
-                i_refresh_chat(app->chats[i]);
-        }
-        cal_backend_store(app->backend);
-
+        changed = TRUE;
         {
             const char_t *text = event.text;
             const CalBuddy *buddy = NULL;
@@ -2411,6 +3146,21 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
             }
         }
     }
+
+    if (changed == TRUE)
+    {
+        i_rebuild_rows(app);
+        i_refresh_table(app);
+        for (i = 0; i < CAL_MAX_CHATS; i += 1)
+        {
+            if (app->chats[i] != NULL)
+                i_refresh_chat(app->chats[i]);
+        }
+        cal_backend_store(app->backend);
+    }
+
+    if (app->was_connected != cal_backend_is_connected(app->backend))
+        i_show_status(app, app->status_note);
 
     unref(prtime);
     unref(ctime);

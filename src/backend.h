@@ -39,6 +39,8 @@ typedef struct _cal_buddy_t
     char_t status_text[128];
     CalMessage messages[PHIRAP_MAX_MESSAGES];
     uint32_t message_count;
+    char_t photo[256];
+    uint32_t photo_version;
 } CalBuddy;
 
 typedef struct _cal_event_t
@@ -60,9 +62,18 @@ typedef struct _cal_account_t
     bool_t auto_connect;
 } CalAccount;
 
-typedef struct _backend_t Backend;
+typedef enum _cal_login_state_t
+{
+    ekCAL_LOGIN_IDLE = 0,
+    ekCAL_LOGIN_WAITING,
+    ekCAL_LOGIN_CODE,
+    ekCAL_LOGIN_PASSWORD,
+    ekCAL_LOGIN_READY,
+    ekCAL_LOGIN_FAILED
+} cal_login_state_t;
 
-typedef void (*CalTestLog)(const char_t *text, void *context);
+typedef struct _backend_t Backend;
+typedef struct _telegram_backend_t CalLogin;
 
 Backend *cal_backend_create(void);
 void cal_backend_destroy(Backend **backend);
@@ -71,13 +82,14 @@ bool_t cal_backend_telegram_available(void);
 bool_t cal_backend_connect(Backend *backend, const char_t *protocol, const char_t *jid,
                            const char_t *password, const char_t *server,
                            const char_t *api_id, const char_t *api_hash);
-bool_t cal_backend_test_connection(const char_t *protocol, const char_t *jid,
-                                   const char_t *password, const char_t *server,
-                                   const char_t *api_id, const char_t *api_hash);
-bool_t cal_backend_test_connection_logged(const char_t *protocol, const char_t *jid,
-                                          const char_t *password, const char_t *server,
-                                          const char_t *api_id, const char_t *api_hash,
-                                          CalTestLog log, void *context);
+bool_t cal_backend_test_connection(const char_t *jid, const char_t *password,
+                                   const char_t *server);
+bool_t cal_backend_telegram_configured(void);
+bool_t cal_backend_photo_path(const char_t *handle, char_t *out, const uint32_t size);
+CalLogin *cal_backend_login_start(Backend *backend, const char_t *identity);
+cal_login_state_t cal_backend_login_state(CalLogin *login, char_t *note, const uint32_t size);
+bool_t cal_backend_login_send(CalLogin *login, const char_t *secret);
+void cal_backend_login_close(CalLogin **login);
 bool_t cal_backend_is_connected(const Backend *backend);
 const char_t *cal_backend_connection_text(const Backend *backend);
 uint32_t cal_backend_buddy_count(const Backend *backend);
@@ -115,5 +127,7 @@ bool_t cal_backend_restore(Backend *backend);
 bool_t cal_backend_poll(Backend *backend, CalEvent *event);
 bool_t cal_settings_show_log(void);
 bool_t cal_settings_set_show_log(const bool_t show);
+uint32_t cal_settings_text_size(void);
+bool_t cal_settings_set_text_size(const uint32_t size);
 
 #endif

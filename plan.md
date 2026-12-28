@@ -105,7 +105,7 @@ Rules:
 6. Add Telegram with TDLib. Implemented, optional build.
    - Use the TDLib JSON C API.
    - Poll updates on a worker/ticker boundary.
-   - Phone/bot-token/code/2FA login; the password field accepts `code` or `code:2FA-password`.
+   - Login in steps: phone number or bot token, code, and the two-step password only if Telegram asks for it.
    - Contacts, chats and text messages.
    - Temporary real connection test with a separate per-identity TDLib test database.
    - Optional build: the app builds without `tdjson` but cannot connect to Telegram.
@@ -245,14 +245,14 @@ Next steps when returning:
 - `src/telegram.c` / `src/telegram.h` use the TDLib JSON C API on a worker thread, with auth-state handling, chats, incoming text messages, outgoing sends and a connection test client.
 - `CalAccount` gained `protocol`; legacy `api_id` and `api_hash` fields are only read to migrate old saved Telegram accounts and are cleared on write; existing XMPP accounts default to XMPP and keep their old state paths.
 - Telegram state lives in `state-telegram.txt` or `state-telegram-NAME.txt`; XMPP state paths are unchanged.
-- The account dialog has a protocol selector. Telegram identity is a phone number or bot token; the password field takes a login code, or `code:2FA-password` when two-step verification is enabled.
-- Telegram Test uses a separate TDLib database directory so it does not conflict with an active login.
+- **Add Account...** asks for the protocol first. Telegram has its own login dialog: phone number or bot token, then the code, then the password only if two-step verification is enabled. Codes and passwords are not saved.
+- There is no Telegram test button: the login dialog and the normal connection use the same TDLib database, one after the other.
 
 Verification when returning:
 
 1. Clean and rebuild. Configure should show `Telegram backend: enabled (...)` when `tdjson` is installed.
-2. Add a Telegram account with a phone number and the first login code after the builder sets `telegram-app.json`. Save should connect and the status line should become `Telegram connected`.
-3. With two-step verification, use `code:2FA-password` in the password field.
+2. After the builder sets `telegram-app.json`, add a Telegram account: enter the phone number, click **Next**, enter the code, click **Log In**. The dialog closes and the status line should show the account as connected.
+3. With two-step verification, the dialog asks for the password after the code. A wrong code or password shows a message and can be entered again.
 4. Verify chats appear in the buddy list, incoming text messages open/update conversations and outgoing messages are sent.
 5. Add an XMPP account and switch between the two accounts from the Manage accounts table to confirm separate rosters and messages.
 6. If the bot-token flow is used, put `123456:TOKEN` in the identity field and leave the password field empty.

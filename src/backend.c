@@ -74,6 +74,8 @@ static void i_init_buddy(CalBuddy *buddy, const char_t *name, const char_t *hand
     bstd_sprintf(buddy->status_text, sizeof(buddy->status_text), "%s",
                  status_text != NULL ? status_text : "");
     buddy->message_count = 0;
+    buddy->photo[0] = '\0';
+    buddy->photo_version += 1;
 }
 
 static void i_add_message(Backend *backend, const uint32_t index, const bool_t own,
@@ -212,6 +214,18 @@ static uint32_t i_find_buddy(const Backend *backend, const char_t *handle)
     return PHIRAP_MAX_BUDDIES;
 }
 
+static void i_set_photo(Backend *backend, const char_t *handle, const char_t *path)
+{
+    uint32_t index = i_find_buddy(backend, handle);
+
+    if (index >= PHIRAP_MAX_BUDDIES)
+        return;
+    bstd_sprintf(backend->buddies[index].photo, sizeof(backend->buddies[index].photo),
+                 "%s", path);
+    backend->buddies[index].photo_version += 1;
+    i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "");
+}
+
 static uint32_t i_contact(Backend *backend, const char_t *name, const char_t *jid,
                           const cal_status_t status, const char_t *status_text)
 {
@@ -254,6 +268,10 @@ static void i_poll_xmpp_events(Backend *backend)
             if (index < PHIRAP_MAX_BUDDIES)
                 i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "Contact list updated");
         }
+        else if (event.type == ekCAL_XMPP_EVENT_PHOTO)
+        {
+            i_set_photo(backend, event.jid, event.text);
+        }
         else if (event.type == ekCAL_XMPP_EVENT_PRESENCE)
         {
             uint32_t index = i_contact(backend, "", event.jid, event.status, event.text);
@@ -287,7 +305,16 @@ static void i_poll_telegram_events(Backend *backend)
         {
             uint32_t index = i_contact(backend, event.name, event.jid, ekCAL_AVAILABLE, "");
             if (index < PHIRAP_MAX_BUDDIES)
+            {
+                if (event.name[0] != '\0')
+                    bstd_sprintf(backend->buddies[index].name,
+                                 sizeof(backend->buddies[index].name), "%s", event.name);
                 i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "Contact list updated");
+            }
+        }
+        else if (event.type == ekCAL_TG_EVENT_PHOTO)
+        {
+            i_set_photo(backend, event.jid, event.text);
         }
         else if (event.type == ekCAL_TG_EVENT_MESSAGE)
         {
@@ -1150,6 +1177,7 @@ static bool_t i_load_account_store(AccountStore *store)
 {
     char_t path[1200];
     char_t line[CAL_LINE_MAX];
+    char_t next_name[64];
     CalAccount current;
     FILE *file;
     bool_t have_current = FALSE;
@@ -1182,9 +1210,10 @@ static bool_t i_load_account_store(AccountStore *store)
             i_strip_eol(line);
             if (i_json_read_string(line, "active", store->active, sizeof(store->active)) == TRUE)
                 continue;
-            if (i_json_read_string(line, "name", current.name, sizeof(current.name)) == TRUE)
+            if (i_json_read_string(line, "name", next_name, sizeof(next_name)) == TRUE)
             {
                 i_push_account(store, &current, &have_current, &changed);
+                bstd_sprintf(current.name, sizeof(current.name), "%s", next_name);
                 have_current = TRUE;
                 continue;
             }
@@ -1357,14 +1386,15 @@ static bool_t i_save_active_account(const Backend *backend)
     if (account.name[0] == '\0')
         i_account_default_name(&account, account.name, sizeof(account.name));
 
-    index = i_find_account(&store, store.active);
-    if (index == PHIRAP_MAX_ACCOUNTS)
-        index = i_find_account(&store, account.name);
+    index = i_find_account(&store, account.name);
+    if (index == PHIRAP_MAX_ACCOUNTS && backend->account_marker[0] == '\0')
+        index = i_find_account(&store, store.active);
 
     bstd_sprintf(account.jid, sizeof(account.jid), "%s", backend->jid);
     bstd_sprintf(account.password, sizeof(account.password), "%s", backend->password);
     bstd_sprintf(account.server, sizeof(account.server), "%s", backend->server);
-    if (index != PHIRAP_MAX_ACCOUNTS)
+    if (index != PHIRAP_MAX_ACCOUNTS
+        && i_is_telegram(store.accounts[index].protocol) == i_is_telegram(account.protocol))
     {
         const CalAccount *saved = &store.accounts[index];
 
@@ -1459,6 +1489,11 @@ bool_t cal_backend_connect(Backend *backend, const char_t *protocol, const char_
                            const char_t *password, const char_t *server,
                            const char_t *api_id, const char_t *api_hash)
 {
+    char_t own_jid[128];
+    char_t own_password[128];
+    char_t own_server[128];
+    char_t own_id[32];
+    char_t own_hash[64];
     char_t baked_id[32];
     char_t baked_hash[64];
     const char_t *effective_id;
@@ -1467,6 +1502,17 @@ bool_t cal_backend_connect(Backend *backend, const char_t *protocol, const char_
 
     if (backend == NULL || jid == NULL || jid[0] == '\0')
         return FALSE;
+
+    bstd_sprintf(own_jid, sizeof(own_jid), "%s", jid);
+    bstd_sprintf(own_password, sizeof(own_password), "%s", password != NULL ? password : "");
+    bstd_sprintf(own_server, sizeof(own_server), "%s", server != NULL ? server : "");
+    bstd_sprintf(own_id, sizeof(own_id), "%s", api_id != NULL ? api_id : "");
+    bstd_sprintf(own_hash, sizeof(own_hash), "%s", api_hash != NULL ? api_hash : "");
+    jid = own_jid;
+    password = own_password;
+    server = own_server;
+    api_id = own_id;
+    api_hash = own_hash;
 
     telegram = i_is_telegram(protocol);
     if (telegram == FALSE && (password == NULL || password[0] == '\0'))
@@ -1535,29 +1581,82 @@ bool_t cal_backend_connect(Backend *backend, const char_t *protocol, const char_
     return TRUE;
 }
 
-bool_t cal_backend_test_connection_logged(const char_t *protocol, const char_t *jid,
-                                          const char_t *password, const char_t *server,
-                                          const char_t *api_id, const char_t *api_hash,
-                                          CalTestLog log, void *context)
+bool_t cal_backend_test_connection(const char_t *jid, const char_t *password,
+                                   const char_t *server)
 {
-    if (i_is_telegram(protocol) == TRUE)
-        return cal_telegram_test_connection_logged(jid, password, api_id, api_hash,
-                                                   log, context);
     if (cal_backend_xmpp_available() == FALSE)
         return FALSE;
-    unref(api_id);
-    unref(api_hash);
-    unref(log);
-    unref(context);
     return cal_xmpp_test_connection(jid, password, server);
 }
 
-bool_t cal_backend_test_connection(const char_t *protocol, const char_t *jid,
-                                   const char_t *password, const char_t *server,
-                                   const char_t *api_id, const char_t *api_hash)
+bool_t cal_backend_photo_path(const char_t *handle, char_t *out, const uint32_t size)
 {
-    return cal_backend_test_connection_logged(protocol, jid, password, server,
-                                              api_id, api_hash, NULL, NULL);
+    char_t dir[1024];
+    uint32_t first = 2166136261u;
+    uint32_t second = 5381u;
+    const char_t *p;
+
+    if (handle == NULL || handle[0] == '\0' || i_config_dir(dir, sizeof(dir)) == FALSE)
+        return FALSE;
+    for (p = handle; *p != '\0'; p += 1)
+    {
+        uint32_t c = (uint32_t)tolower((unsigned char)*p);
+
+        first = (first ^ c) * 16777619u;
+        second = second * 33u + c;
+    }
+#if defined(_WIN32)
+    if (strlen(dir) + 40 > size)
+        return FALSE;
+    bstd_sprintf(out, size, "%s\\photos", dir);
+    CAL_CREATE_DIR(out);
+    bstd_sprintf(out, size, "%s\\photos\\%08x%08x", dir, first, second);
+#else
+    if (strlen(dir) + 40 > size)
+        return FALSE;
+    bstd_sprintf(out, size, "%s/photos", dir);
+    CAL_CREATE_DIR(out);
+    bstd_sprintf(out, size, "%s/photos/%08x%08x", dir, first, second);
+#endif
+    return TRUE;
+}
+
+bool_t cal_backend_telegram_configured(void)
+{
+    char_t api_id[32];
+    char_t api_hash[64];
+
+    i_baked_credentials(api_id, sizeof(api_id), api_hash, sizeof(api_hash));
+    return api_id[0] != '\0' && api_hash[0] != '\0' ? TRUE : FALSE;
+}
+
+CalLogin *cal_backend_login_start(Backend *backend, const char_t *identity)
+{
+    char_t api_id[32];
+    char_t api_hash[64];
+
+    if (backend == NULL || identity == NULL || identity[0] == '\0')
+        return NULL;
+    if (i_is_telegram(backend->protocol) == TRUE && strcmp(backend->jid, identity) == 0)
+        cal_telegram_disconnect(backend->telegram);
+    i_baked_credentials(api_id, sizeof(api_id), api_hash, sizeof(api_hash));
+    return cal_telegram_login_start(identity, api_id, api_hash);
+}
+
+cal_login_state_t cal_backend_login_state(CalLogin *login, char_t *note, const uint32_t size)
+{
+    return cal_telegram_login_state(login, note, size);
+}
+
+bool_t cal_backend_login_send(CalLogin *login, const char_t *secret)
+{
+    return cal_telegram_login_send(login, secret);
+}
+
+void cal_backend_login_close(CalLogin **login)
+{
+    if (login != NULL && *login != NULL)
+        cal_telegram_destroy(login);
 }
 
 bool_t cal_backend_is_connected(const Backend *backend)
@@ -2058,28 +2157,30 @@ static bool_t i_settings_path(char_t *out, const uint32_t size)
     return TRUE;
 }
 
-bool_t cal_settings_show_log(void)
+static void i_read_settings(bool_t *show_log, uint32_t *text_size)
 {
     char_t path[1200];
     char_t line[128];
-    bool_t show = TRUE;
     FILE *file;
 
+    *show_log = TRUE;
+    *text_size = 0;
     if (i_settings_path(path, sizeof(path)) == FALSE)
-        return TRUE;
+        return;
     file = fopen(path, "rb");
     if (file == NULL)
-        return TRUE;
+        return;
     while (fgets(line, sizeof(line), file) != NULL)
     {
         if (strncmp(line, "show_log=", 9) == 0)
-            show = line[9] == '0' ? FALSE : TRUE;
+            *show_log = line[9] == '0' ? FALSE : TRUE;
+        else if (strncmp(line, "text_size=", 10) == 0 && line[10] >= '0' && line[10] <= '3')
+            *text_size = (uint32_t)(line[10] - '0');
     }
     fclose(file);
-    return show;
 }
 
-bool_t cal_settings_set_show_log(const bool_t show)
+static bool_t i_write_settings(const bool_t show_log, const uint32_t text_size)
 {
     char_t path[1200];
     FILE *file;
@@ -2090,8 +2191,45 @@ bool_t cal_settings_set_show_log(const bool_t show)
     file = fopen(path, "wb");
     if (file == NULL)
         return FALSE;
-    written = fprintf(file, "show_log=%d\n", show == TRUE ? 1 : 0);
+    written = fprintf(file, "show_log=%d\ntext_size=%u\n", show_log == TRUE ? 1 : 0,
+                      (unsigned int)text_size);
     if (fclose(file) != 0 || written < 0)
         return FALSE;
     return TRUE;
+}
+
+bool_t cal_settings_show_log(void)
+{
+    bool_t show_log;
+    uint32_t text_size;
+
+    i_read_settings(&show_log, &text_size);
+    return show_log;
+}
+
+bool_t cal_settings_set_show_log(const bool_t show)
+{
+    bool_t show_log;
+    uint32_t text_size;
+
+    i_read_settings(&show_log, &text_size);
+    return i_write_settings(show, text_size);
+}
+
+uint32_t cal_settings_text_size(void)
+{
+    bool_t show_log;
+    uint32_t text_size;
+
+    i_read_settings(&show_log, &text_size);
+    return text_size;
+}
+
+bool_t cal_settings_set_text_size(const uint32_t size)
+{
+    bool_t show_log;
+    uint32_t text_size;
+
+    i_read_settings(&show_log, &text_size);
+    return i_write_settings(show_log, size);
 }

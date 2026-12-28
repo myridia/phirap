@@ -36,6 +36,7 @@ extern struct TdJson *td_json_client_create(void);
 extern void td_json_client_destroy(struct TdJson *client);
 extern const char_t *td_json_client_receive(struct TdJson *client, const double timeout);
 extern void td_json_client_send(struct TdJson *client, const char_t *request);
+extern const char_t *td_json_client_execute(struct TdJson *client, const char_t *request);
 
 #endif
 
@@ -54,7 +55,14 @@ struct _telegram_backend_t
     char_t api_hash[64];
     char_t status_text[128];
     cal_status_t status;
+    bool_t login;
+    cal_login_state_t login_state;
+    cal_login_state_t login_step;
+    char_t login_note[256];
 #if PHIRAP_HAVE_TELEGRAM
+    char_t secret[128];
+    bool_t secret_ready;
+    bool_t phone_sent;
     char_t database[512];
     Thread *thread;
     struct TdJson *client;
@@ -163,6 +171,76 @@ static const char_t *i_find_key(const char_t *json, const char_t *key)
     return NULL;
 }
 
+static bool_t i_hex4(const char_t *text, uint32_t *code)
+{
+    uint32_t value = 0;
+    uint32_t i;
+
+    for (i = 0; i < 4; i += 1)
+    {
+        char_t c = text[i];
+
+        value *= 16;
+        if (c >= '0' && c <= '9')
+            value += (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            value += (uint32_t)(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F')
+            value += (uint32_t)(c - 'A') + 10;
+        else
+            return FALSE;
+    }
+    *code = value;
+    return TRUE;
+}
+
+static uint32_t i_utf8_encode(const uint32_t code, char_t *out)
+{
+    if (code < 0x80)
+    {
+        out[0] = (char_t)code;
+        return 1;
+    }
+    if (code < 0x800)
+    {
+        out[0] = (char_t)(0xC0 | (code >> 6));
+        out[1] = (char_t)(0x80 | (code & 0x3F));
+        return 2;
+    }
+    if (code < 0x10000)
+    {
+        out[0] = (char_t)(0xE0 | (code >> 12));
+        out[1] = (char_t)(0x80 | ((code >> 6) & 0x3F));
+        out[2] = (char_t)(0x80 | (code & 0x3F));
+        return 3;
+    }
+    out[0] = (char_t)(0xF0 | (code >> 18));
+    out[1] = (char_t)(0x80 | ((code >> 12) & 0x3F));
+    out[2] = (char_t)(0x80 | ((code >> 6) & 0x3F));
+    out[3] = (char_t)(0x80 | (code & 0x3F));
+    return 4;
+}
+
+static uint32_t i_utf8_trim(const char_t *text, const uint32_t size)
+{
+    uint32_t start = size;
+    uint32_t need = 1;
+    unsigned char lead;
+
+    while (start > 0 && ((unsigned char)text[start - 1] & 0xC0) == 0x80)
+        start -= 1;
+    if (start == 0)
+        return size;
+    lead = (unsigned char)text[start - 1];
+    if (lead >= 0xF0)
+        need = 4;
+    else if (lead >= 0xE0)
+        need = 3;
+    else if (lead >= 0xC0)
+        need = 2;
+    return size - (start - 1) < need ? start - 1 : size;
+}
+
 static bool_t i_json_string(const char_t *json, const char_t *key, char_t *out,
                             const uint32_t size)
 {
@@ -207,6 +285,36 @@ static bool_t i_json_string(const char_t *json, const char_t *key, char_t *out,
                         out[n++] = '\r';
                     else if (*value == 't')
                         out[n++] = '\t';
+                    else if (*value == 'u')
+                    {
+                        uint32_t code = 0;
+                        uint32_t low = 0;
+                        uint32_t length;
+                        char_t bytes[4];
+
+                        if (i_hex4(value + 1, &code) == TRUE)
+                        {
+                            value += 4;
+                            if (code >= 0xD800 && code <= 0xDBFF && value[1] == '\\'
+                                && value[2] == 'u' && i_hex4(value + 3, &low) == TRUE
+                                && low >= 0xDC00 && low <= 0xDFFF)
+                            {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                value += 6;
+                            }
+                            if (code == 0 || (code >= 0xD800 && code <= 0xDFFF))
+                                code = 0xFFFD;
+                        }
+                        else
+                        {
+                            code = 'u';
+                        }
+                        length = i_utf8_encode(code, bytes);
+                        if (n + length >= size)
+                            break;
+                        memcpy(out + n, bytes, length);
+                        n += length;
+                    }
                     else
                         out[n++] = *value;
                 }
@@ -216,6 +324,8 @@ static bool_t i_json_string(const char_t *json, const char_t *key, char_t *out,
                 }
                 value += 1;
             }
+            if (*value != '"')
+                n = i_utf8_trim(out, n);
             out[n] = '\0';
             return TRUE;
         }
@@ -551,39 +661,6 @@ static void i_test_database(char_t *out, const uint32_t size, const char_t *iden
     i_migrate_database(out);
 }
 
-static void i_secret_part(const char_t *secret, const bool_t first, char_t *out,
-                          const uint32_t size)
-{
-    const char_t *source;
-    size_t length;
-    uint32_t n = 0;
-
-    if (out == NULL || size == 0)
-        return;
-    out[0] = '\0';
-    if (secret == NULL)
-        return;
-
-    source = secret;
-    length = strlen(secret);
-    if (strchr(secret, ':') != NULL)
-    {
-        const char_t *colon = strchr(secret, ':');
-
-        if (first == TRUE)
-            length = (size_t)(colon - secret);
-        else
-            source = colon + 1;
-    }
-
-    while (n + 1 < size && n < length && source[n] != '\0')
-    {
-        out[n] = source[n];
-        n += 1;
-    }
-    out[n] = '\0';
-}
-
 static bool_t i_valid_api_id_text(const char_t *text)
 {
     bool_t nonzero;
@@ -647,7 +724,7 @@ static void i_set_parameters(struct TdJson *client, const char_t *api_id,
 }
 
 static bool_t i_send_auth_request(struct TdJson *client, const char_t *state,
-                                  const char_t *identity, const char_t *password,
+                                  const char_t *identity,
                                   const char_t *api_id, const char_t *api_hash,
                                   const char_t *database_directory)
 {
@@ -682,40 +759,7 @@ static bool_t i_send_auth_request(struct TdJson *client, const char_t *state,
         td_json_client_send(client, request);
         return TRUE;
     }
-    if (strcmp(state, "authorizationStateWaitCode") == 0)
-    {
-        char_t code[256];
-
-        i_secret_part(password, TRUE, code, sizeof(code));
-        if (code[0] == '\0')
-            return FALSE;
-        i_json_escape(value, sizeof(value), code);
-        bstd_sprintf(request, sizeof(request),
-                     "{\"@type\":\"checkAuthenticationCode\",\"code\":\"%s\"}", value);
-        td_json_client_send(client, request);
-        return TRUE;
-    }
-    if (strcmp(state, "authorizationStateWaitPassword") == 0)
-    {
-        char_t secret[256];
-
-        i_secret_part(password, FALSE, secret, sizeof(secret));
-        if (secret[0] == '\0')
-            return FALSE;
-        i_json_escape(value, sizeof(value), secret);
-        bstd_sprintf(request, sizeof(request),
-                     "{\"@type\":\"checkAuthenticationPassword\",\"password\":\"%s\"}", value);
-        td_json_client_send(client, request);
-        return TRUE;
-    }
-    if (strcmp(state, "authorizationStateWaitRegistration") == 0)
-    {
-        td_json_client_send(client,
-                            "{\"@type\":\"registerUser\","
-                            "\"first_name\":\"Phirap\",\"last_name\":\"User\"}");
-        return TRUE;
-    }
-    return TRUE;
+    return FALSE;
 }
 
 static bool_t i_auth_state(const char_t *json, char_t *state, const uint32_t size)
@@ -745,7 +789,75 @@ static void i_send_ready_requests(TelegramBackend *backend, struct TdJson *clien
                         "{\"@type\":\"getChats\",\"offset_chat_id\":\"0\",\"limit\":100}");
 }
 
-static void i_process_chat(TelegramBackend *backend, const char_t *json)
+static void i_photo_event(TelegramBackend *backend, const char_t *chat_id, const char_t *path)
+{
+    CalTelegramEvent event;
+
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_PHOTO;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", chat_id);
+    bstd_sprintf(event.text, sizeof(event.text), "%s", path);
+    i_push_event(backend, &event);
+}
+
+static bool_t i_photo_file(TelegramBackend *backend, const char_t *chat_id, const char_t *file)
+{
+    char_t path[256];
+
+    if (i_json_bool(file, "is_downloading_completed") == FALSE
+        || i_json_string(file, "path", path, sizeof(path)) == FALSE || path[0] == '\0')
+        return FALSE;
+    i_photo_event(backend, chat_id, path);
+    return TRUE;
+}
+
+static bool_t i_process_photo(TelegramBackend *backend, struct TdJson *client,
+                              const char_t *chat_id, const char_t *json)
+{
+    const char_t *info = strstr(json, "\"chatPhotoInfo\"");
+    const char_t *last = strstr(json, "\"last_message\"");
+    const char_t *small_file;
+    char_t file_id[32];
+    char_t request[320];
+
+    if (info == NULL || (last != NULL && info > last))
+        return FALSE;
+    small_file = strstr(info, "\"small\"");
+    if (small_file == NULL)
+        return FALSE;
+    if (i_photo_file(backend, chat_id, small_file) == TRUE)
+        return TRUE;
+    if (i_json_string(small_file, "id", file_id, sizeof(file_id)) == FALSE)
+        return FALSE;
+    bstd_sprintf(request, sizeof(request),
+                 "{\"@type\":\"downloadFile\",\"file_id\":%s,\"priority\":1,"
+                 "\"offset\":0,\"limit\":0,\"synchronous\":true,\"@extra\":\"photo:%s\"}",
+                 file_id, chat_id);
+    td_json_client_send(client, request);
+    return TRUE;
+}
+
+static void i_process_photo_update(TelegramBackend *backend, struct TdJson *client,
+                                   const char_t *json)
+{
+    char_t chat_id[64];
+
+    if (i_json_string(json, "chat_id", chat_id, sizeof(chat_id)) == FALSE)
+        return;
+    if (i_process_photo(backend, client, chat_id, json) == FALSE)
+        i_photo_event(backend, chat_id, "");
+}
+
+static void i_process_file(TelegramBackend *backend, const char_t *json)
+{
+    char_t extra[96];
+
+    if (i_json_string(json, "@extra", extra, sizeof(extra)) == TRUE
+        && strncmp(extra, "photo:", 6) == 0)
+        i_photo_file(backend, extra + 6, json);
+}
+
+static void i_process_chat(TelegramBackend *backend, struct TdJson *client, const char_t *json)
 {
     const char_t *chat;
     char_t id[128];
@@ -769,6 +881,7 @@ static void i_process_chat(TelegramBackend *backend, const char_t *json)
     bstd_sprintf(event.name, sizeof(event.name), "%s", name);
     bstd_sprintf(event.jid, sizeof(event.jid), "%s", id);
     i_push_event(backend, &event);
+    i_process_photo(backend, client, id, chat);
 }
 
 static void i_process_message(TelegramBackend *backend, const char_t *json)
@@ -841,6 +954,148 @@ static void i_request_chats(struct TdJson *client, const char_t *json)
     }
 }
 
+static void i_login_set(TelegramBackend *backend, const cal_login_state_t state,
+                        const char_t *note)
+{
+    bmutex_lock(backend->mutex);
+    backend->login_state = state;
+    if (state == ekCAL_LOGIN_CODE || state == ekCAL_LOGIN_PASSWORD)
+        backend->login_step = state;
+    bstd_sprintf(backend->login_note, sizeof(backend->login_note), "%s", note);
+    bmutex_unlock(backend->mutex);
+}
+
+static const char_t *i_login_code_note(const char_t *json)
+{
+    const char_t *type = i_find_key(json, "type");
+    char_t name[80];
+
+    if (type != NULL && i_json_string(type, "@type", name, sizeof(name)) == TRUE)
+    {
+        if (strcmp(name, "authenticationCodeTypeTelegramMessage") == 0)
+            return "Telegram sent a code to the Telegram app on your phone. Look for the chat named \"Telegram\".";
+        if (strncmp(name, "authenticationCodeTypeSms", 25) == 0)
+            return "Telegram sent you a code by SMS.";
+        if (strcmp(name, "authenticationCodeTypeCall") == 0)
+            return "Telegram is calling you to tell you the code.";
+    }
+    return "Telegram sent you a login code.";
+}
+
+static void i_login_auth_state(TelegramBackend *backend, struct TdJson *client,
+                               const char_t *state, const char_t *json)
+{
+    if (strcmp(state, "authorizationStateWaitCode") == 0)
+    {
+        i_login_set(backend, ekCAL_LOGIN_CODE, i_login_code_note(json));
+    }
+    else if (strcmp(state, "authorizationStateWaitPassword") == 0)
+    {
+        i_login_set(backend, ekCAL_LOGIN_PASSWORD,
+                    "Your account is protected with a password (two-step verification). Please enter it.");
+    }
+    else if (strcmp(state, "authorizationStateWaitRegistration") == 0)
+    {
+        i_login_set(backend, ekCAL_LOGIN_FAILED,
+                    "This number has no Telegram account yet. Create one in the official Telegram app first.");
+    }
+    else if (strcmp(state, "authorizationStateWaitPhoneNumber") == 0
+             || strcmp(state, "authorizationStateWaitTdlibParameters") == 0
+             || strcmp(state, "authorizationStateWaitEncryptionKey") == 0)
+    {
+        if (strcmp(state, "authorizationStateWaitPhoneNumber") == 0)
+        {
+            if (backend->phone_sent == TRUE)
+                return;
+            backend->phone_sent = TRUE;
+        }
+        i_send_auth_request(client, state, backend->identity, backend->api_id,
+                            backend->api_hash, backend->database);
+    }
+    else if (strncmp(state, "authorizationStateWait", 22) == 0)
+    {
+        i_login_set(backend, ekCAL_LOGIN_FAILED,
+                    "Telegram asks for a login step that Phirap does not support yet. Log in once with the official Telegram app, then try again.");
+    }
+    else
+    {
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram ended the login. Please try again.");
+    }
+}
+
+static void i_login_error(TelegramBackend *backend, const char_t *json)
+{
+    cal_login_state_t state;
+    cal_login_state_t step;
+    char_t message[160];
+    char_t note[256];
+
+    bmutex_lock(backend->mutex);
+    state = backend->login_state;
+    step = backend->login_step;
+    bmutex_unlock(backend->mutex);
+    if (state != ekCAL_LOGIN_WAITING)
+        return;
+    if (i_json_string(json, "message", message, sizeof(message)) == FALSE)
+        bstd_sprintf(message, sizeof(message), "%s", "unknown error");
+
+    if (strstr(message, "PHONE_CODE_INVALID") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_CODE, "That code is wrong. Please try again.");
+    else if (strstr(message, "PASSWORD_HASH_INVALID") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_PASSWORD, "That password is wrong. Please try again.");
+    else if (strstr(message, "PHONE_CODE_EXPIRED") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "The code is no longer valid. Click Next to get a new one.");
+    else if (strstr(message, "PHONE_NUMBER_INVALID") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram does not know this phone number. Check it, with the country code.");
+    else if (strstr(message, "PHONE_NUMBER_BANNED") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram has blocked this phone number.");
+    else if (strstr(message, "ACCESS_TOKEN") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "This bot token is not valid.");
+    else if (strstr(message, "FLOOD") != NULL || strstr(message, "Too Many Requests") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "Too many tries. Telegram asks you to wait a while before you try again.");
+    else if (strstr(message, "API_ID") != NULL || strstr(message, "api_id") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram does not accept this copy of Phirap (API ID or hash).");
+    else if (strstr(message, "lock") != NULL)
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "This account is already open. Is Phirap running twice?");
+    else
+    {
+        bstd_sprintf(note, sizeof(note), "Telegram says: %s", message);
+        i_login_set(backend, step == ekCAL_LOGIN_IDLE ? ekCAL_LOGIN_FAILED : step, note);
+    }
+}
+
+static void i_login_process_secret(TelegramBackend *backend, struct TdJson *client)
+{
+    cal_login_state_t step;
+    char_t secret[128];
+    char_t value[800];
+    char_t request[1024];
+
+    bmutex_lock(backend->mutex);
+    if (backend->secret_ready == FALSE)
+    {
+        bmutex_unlock(backend->mutex);
+        return;
+    }
+    backend->secret_ready = FALSE;
+    step = backend->login_step;
+    bstd_sprintf(secret, sizeof(secret), "%s", backend->secret);
+    memset(backend->secret, 0, sizeof(backend->secret));
+    bmutex_unlock(backend->mutex);
+
+    i_json_escape(value, sizeof(value), secret);
+    if (step == ekCAL_LOGIN_PASSWORD)
+        bstd_sprintf(request, sizeof(request),
+                     "{\"@type\":\"checkAuthenticationPassword\",\"password\":\"%s\"}", value);
+    else
+        bstd_sprintf(request, sizeof(request),
+                     "{\"@type\":\"checkAuthenticationCode\",\"code\":\"%s\"}", value);
+    td_json_client_send(client, request);
+    memset(secret, 0, sizeof(secret));
+    memset(value, 0, sizeof(value));
+    memset(request, 0, sizeof(request));
+}
+
 static void i_process_response(TelegramBackend *backend, struct TdJson *client,
                                const char_t *json)
 {
@@ -860,6 +1115,11 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
             bmutex_lock(backend->mutex);
             backend->connected = TRUE;
             bmutex_unlock(backend->mutex);
+            if (backend->login == TRUE)
+            {
+                i_login_set(backend, ekCAL_LOGIN_READY, "Logged in.");
+                return;
+            }
             i_connection_event(backend, "Telegram connected");
             i_send_ready_requests(backend, client);
         }
@@ -871,18 +1131,41 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
                     return;
                 backend->parameters_sent = TRUE;
             }
-            if (i_send_auth_request(client, state, backend->identity, backend->password,
+            if (backend->login == TRUE)
+            {
+                i_login_auth_state(backend, client, state, json);
+                return;
+            }
+            if (strcmp(state, "authorizationStateWaitPhoneNumber") == 0
+                && i_is_bot_token(backend->identity) == FALSE)
+            {
+                i_connection_event(backend, "Not logged in to Telegram. Open Accounts > Manage Accounts, click Edit, then Log In Again.");
+                return;
+            }
+            if (strncmp(state, "authorizationStateWait", 22) != 0)
+                return;
+            if (i_send_auth_request(client, state, backend->identity,
                                     backend->api_id, backend->api_hash,
                                     backend->database) == FALSE)
-                i_connection_event(backend, "Telegram login code or password required");
+                i_connection_event(backend, "Not logged in to Telegram. Open Accounts > Manage Accounts, click Edit, then Log In Again.");
         }
         return;
     }
 
     if (i_json_string(json, "@type", type, sizeof(type)) == FALSE)
         return;
+    if (backend->login == TRUE)
+    {
+        if (strcmp(type, "error") == 0)
+            i_login_error(backend, json);
+        return;
+    }
     if (strcmp(type, "updateNewChat") == 0 || strcmp(type, "chat") == 0)
-        i_process_chat(backend, json);
+        i_process_chat(backend, client, json);
+    else if (strcmp(type, "updateChatPhoto") == 0)
+        i_process_photo_update(backend, client, json);
+    else if (strcmp(type, "file") == 0)
+        i_process_file(backend, json);
     else if (strcmp(type, "chats") == 0)
         i_request_chats(client, json);
     else if (strcmp(type, "updateNewMessage") == 0)
@@ -935,6 +1218,8 @@ static uint32_t i_thread_main(TelegramBackend *backend)
     struct TdJson *client;
     bool_t running = TRUE;
 
+    td_json_client_execute(NULL,
+                           "{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":1}");
     client = td_json_client_create();
     if (client == NULL)
     {
@@ -958,6 +1243,8 @@ static uint32_t i_thread_main(TelegramBackend *backend)
         if (response != NULL)
             i_process_response(backend, client, response);
         i_process_outgoing(backend, client);
+        if (backend->login == TRUE)
+            i_login_process_secret(backend, client);
         bmutex_lock(backend->mutex);
         running = backend->running;
         bmutex_unlock(backend->mutex);
@@ -984,82 +1271,6 @@ static void i_stop_thread(TelegramBackend *backend)
 
     bthread_wait(backend->thread);
     bthread_close(&backend->thread);
-}
-
-typedef struct _tg_test_state_t TgTestState;
-
-struct _tg_test_state_t
-{
-    bool_t ready;
-    bool_t waiting;
-    bool_t parameters_sent;
-    time_t deadline;
-};
-
-static void i_test_step(TgTestState *state, struct TdJson *client, const char_t *json,
-                        const char_t *identity, const char_t *password,
-                        const char_t *api_id, const char_t *api_hash,
-                        const char_t *database_directory,
-                        CalTestLog log, void *context)
-{
-    char_t auth_state[80];
-    char_t line[320];
-
-    if (log != NULL && json != NULL
-        && (strstr(json, "authorization") != NULL
-            || strstr(json, "\"@type\":\"error\"") != NULL))
-    {
-        bstd_sprintf(line, sizeof(line), "TDLib response: %s", json);
-        log(line, context);
-    }
-    if (i_auth_state(json, auth_state, sizeof(auth_state)) == FALSE)
-    {
-        if (json != NULL && strstr(json, "authorizationStateWaitTdlibParameters") != NULL)
-            bstd_sprintf(auth_state, sizeof(auth_state), "%s",
-                         "authorizationStateWaitTdlibParameters");
-        else
-        {
-            if (json != NULL && strstr(json, "\"@type\":\"error\"") != NULL)
-            {
-                state->waiting = TRUE;
-                if (log != NULL)
-                {
-                    bstd_sprintf(line, sizeof(line), "TDLib error: %s", json);
-                    log(line, context);
-                }
-            }
-            return;
-        }
-    }
-    if (log != NULL)
-    {
-        bstd_sprintf(line, sizeof(line), "TDLib state: %s", auth_state);
-        log(line, context);
-    }
-    if (strcmp(auth_state, "authorizationStateReady") == 0)
-    {
-        state->ready = TRUE;
-        return;
-    }
-    if (strcmp(auth_state, "authorizationStateWaitTdlibParameters") == 0)
-    {
-        if (state->parameters_sent == TRUE)
-            return;
-        state->parameters_sent = TRUE;
-        if (log != NULL)
-            log("Sending setTdlibParameters.", context);
-    }
-    if (i_send_auth_request(client, auth_state, identity, password, api_id, api_hash,
-                            database_directory) == FALSE)
-    {
-        state->waiting = TRUE;
-        if (log != NULL)
-            log("TDLib is waiting for a login code or password.", context);
-    }
-    else if (log != NULL
-             && (strcmp(auth_state, "authorizationStateWaitPhoneNumber") == 0
-                 || strcmp(auth_state, "authorizationStateWaitBotToken") == 0))
-        log("Identity submitted to TDLib; waiting for authorization.", context);
 }
 
 #endif
@@ -1120,6 +1331,8 @@ bool_t cal_telegram_connect(TelegramBackend *backend, const char_t *identity,
     backend->connected = FALSE;
     backend->ready_sent = FALSE;
     backend->parameters_sent = FALSE;
+    backend->phone_sent = FALSE;
+    backend->secret_ready = FALSE;
     backend->running = TRUE;
     backend->event_head = 0;
     backend->event_tail = 0;
@@ -1144,63 +1357,59 @@ bool_t cal_telegram_connect(TelegramBackend *backend, const char_t *identity,
 #endif
 }
 
-bool_t cal_telegram_test_connection_logged(const char_t *identity, const char_t *password,
-                                           const char_t *api_id, const char_t *api_hash,
-                                           CalTestLog log, void *context)
+TelegramBackend *cal_telegram_login_start(const char_t *identity, const char_t *api_id,
+                                          const char_t *api_hash)
 {
-#if PHIRAP_HAVE_TELEGRAM
-    struct TdJson *client;
-    TgTestState state;
-    char_t database[512];
-    char_t line[192];
-    bool_t success = FALSE;
+    TelegramBackend *backend = cal_telegram_create();
 
-    if (identity == NULL || identity[0] == '\0'
-        || i_valid_api_id_text(api_id) == FALSE
-        || api_hash == NULL || api_hash[0] == '\0')
-        return FALSE;
-
-    i_test_database(database, sizeof(database), identity, api_id, api_hash);
-    memset(&state, 0, sizeof(state));
-    state.deadline = time(NULL) + 10;
-    client = td_json_client_create();
-    if (client == NULL)
-        return FALSE;
-
-    if (log != NULL)
-    {
-        bstd_sprintf(line, sizeof(line), "Test database: %s", database);
-        log(line, context);
-    }
-    td_json_client_send(client, "{\"@type\":\"getAuthorizationState\"}");
-    while (state.ready == FALSE && state.waiting == FALSE && time(NULL) < state.deadline)
-    {
-        const char_t *response = td_json_client_receive(client, 0.1);
-
-        if (response != NULL)
-            i_test_step(&state, client, response, identity, password, api_id, api_hash,
-                        database, log, context);
-    }
-
-    success = state.ready;
-    td_json_client_destroy(client);
-    return success;
-#else
-    unref(identity);
-    unref(password);
-    unref(api_id);
-    unref(api_hash);
-    unref(log);
-    unref(context);
-    return FALSE;
-#endif
+    backend->login = TRUE;
+    backend->login_state = ekCAL_LOGIN_WAITING;
+    backend->login_step = ekCAL_LOGIN_IDLE;
+    bstd_sprintf(backend->login_note, sizeof(backend->login_note), "%s", "Contacting Telegram...");
+    if (cal_telegram_connect(backend, identity, "", api_id, api_hash) == FALSE)
+        cal_telegram_destroy(&backend);
+    return backend;
 }
 
-bool_t cal_telegram_test_connection(const char_t *identity, const char_t *password,
-                                    const char_t *api_id, const char_t *api_hash)
+cal_login_state_t cal_telegram_login_state(TelegramBackend *backend, char_t *note,
+                                           const uint32_t size)
 {
-    return cal_telegram_test_connection_logged(identity, password, api_id, api_hash,
-                                               NULL, NULL);
+    cal_login_state_t state;
+
+    if (backend == NULL)
+        return ekCAL_LOGIN_IDLE;
+    bmutex_lock(backend->mutex);
+    state = backend->login_state;
+    if (note != NULL && size > 0)
+        bstd_sprintf(note, size, "%s", backend->login_note);
+    bmutex_unlock(backend->mutex);
+    return state;
+}
+
+bool_t cal_telegram_login_send(TelegramBackend *backend, const char_t *secret)
+{
+#if PHIRAP_HAVE_TELEGRAM
+    bool_t accepted = FALSE;
+
+    if (backend == NULL || secret == NULL || secret[0] == '\0'
+        || strlen(secret) >= sizeof(backend->secret))
+        return FALSE;
+    bmutex_lock(backend->mutex);
+    if (backend->login_state == ekCAL_LOGIN_CODE || backend->login_state == ekCAL_LOGIN_PASSWORD)
+    {
+        bstd_sprintf(backend->secret, sizeof(backend->secret), "%s", secret);
+        backend->secret_ready = TRUE;
+        backend->login_state = ekCAL_LOGIN_WAITING;
+        bstd_sprintf(backend->login_note, sizeof(backend->login_note), "%s", "Checking...");
+        accepted = TRUE;
+    }
+    bmutex_unlock(backend->mutex);
+    return accepted;
+#else
+    unref(backend);
+    unref(secret);
+    return FALSE;
+#endif
 }
 
 bool_t cal_telegram_is_connected(const TelegramBackend *backend)
