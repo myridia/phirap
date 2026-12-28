@@ -11,6 +11,7 @@
 
 #if PHIRAP_HAVE_XMPP
 #include <strophe.h>
+#define CAL_ROSTER_ID "phirap-roster"
 #endif
 
 struct _xmpp_backend_t
@@ -240,7 +241,7 @@ static void i_request_roster(XmppBackend *backend)
     if (ctx == NULL || conn == NULL)
         return;
 
-    iq = xmpp_iq_new(ctx, "get", NULL);
+    iq = xmpp_iq_new(ctx, "get", CAL_ROSTER_ID);
     if (iq == NULL)
         return;
 
@@ -273,7 +274,7 @@ static void i_send_roster_add(XmppBackend *backend, const char_t *jid, const cha
     if (ctx == NULL || conn == NULL || jid == NULL || jid[0] == '\0')
         return;
 
-    iq = xmpp_iq_new(ctx, "set", NULL);
+    iq = xmpp_iq_new(ctx, "set", "phirap-add");
     if (iq != NULL)
     {
         query = xmpp_stanza_new(ctx);
@@ -556,7 +557,13 @@ static int i_iq_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata
     const char_t *xmlns;
 
     if (type != NULL && strcmp(type, "error") == 0)
+    {
+        const char_t *id = xmpp_stanza_get_id(stanza);
+
+        if (id != NULL && strcmp(id, CAL_ROSTER_ID) == 0)
+            i_connection_event(backend, "The server did not send the contact list");
         return 1;
+    }
 
     card = xmpp_stanza_get_child_by_name(stanza, "vCard");
     if (card != NULL)

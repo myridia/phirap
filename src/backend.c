@@ -26,7 +26,7 @@
 #endif
 
 #define CAL_MAX_BUDDIES PHIRAP_MAX_BUDDIES
-#define CAL_MAX_PENDING 128
+#define CAL_MAX_PENDING 512
 #define CAL_LINE_MAX 2048
 #define CAL_FIELD_MAX PHIRAP_MAX_TEXT
 #define CAL_MAX_MOVED_FILES 64
@@ -39,24 +39,28 @@ typedef struct _account_store_t
     char_t active[64];
 } AccountStore;
 
+typedef struct _session_t
+{
+    uint32_t id;
+    CalAccount account;
+    XmppBackend *xmpp;
+    TelegramBackend *telegram;
+    char_t note[256];
+    bool_t wanted;
+    bool_t paused;
+    bool_t dirty;
+} Session;
+
 struct _backend_t
 {
     CalBuddy buddies[CAL_MAX_BUDDIES];
     uint32_t count;
+    Session sessions[PHIRAP_MAX_ACCOUNTS];
+    uint32_t nsessions;
+    uint32_t next_id;
+    char_t active[64];
     cal_status_t status;
     char_t status_text[128];
-    char_t account_name[64];
-    char_t account_marker[64];
-    char_t protocol[16];
-    char_t jid[128];
-    char_t server[128];
-    char_t password[128];
-    char_t api_id[32];
-    char_t api_hash[64];
-    char_t connection_text[256];
-    bool_t auto_connect;
-    XmppBackend *xmpp;
-    TelegramBackend *telegram;
     CalEvent events[CAL_MAX_PENDING];
     uint32_t event_head;
     uint32_t event_tail;
@@ -65,17 +69,90 @@ struct _backend_t
 static bool_t i_load_account_store(AccountStore *store);
 static bool_t i_save_account_store(const AccountStore *store);
 
-static void i_init_buddy(CalBuddy *buddy, const char_t *name, const char_t *handle,
-                         const cal_status_t status, const char_t *status_text)
+static uint32_t i_next_photo_version(void)
 {
+    static uint32_t version = 0;
+
+    version += 1;
+    return version;
+}
+
+static void i_init_buddy(CalBuddy *buddy, const uint32_t account, const char_t *name,
+                         const char_t *handle, const cal_status_t status,
+                         const char_t *status_text)
+{
+    memset(buddy, 0, sizeof(*buddy));
+    buddy->account = account;
     bstd_sprintf(buddy->name, sizeof(buddy->name), "%s", name != NULL ? name : "");
     bstd_sprintf(buddy->handle, sizeof(buddy->handle), "%s", handle != NULL ? handle : "");
     buddy->status = status;
     bstd_sprintf(buddy->status_text, sizeof(buddy->status_text), "%s",
                  status_text != NULL ? status_text : "");
-    buddy->message_count = 0;
-    buddy->photo[0] = '\0';
-    buddy->photo_version += 1;
+    buddy->photo_version = i_next_photo_version();
+}
+
+static CalMessage *i_new_message(CalBuddy *buddy)
+{
+    CalMessage *message;
+
+    if (buddy->message_count >= PHIRAP_MAX_MESSAGES)
+        return NULL;
+    if (buddy->message_count >= buddy->message_size)
+    {
+        uint32_t size = buddy->message_size == 0 ? 16 : buddy->message_size * 2;
+        CalMessage *messages = heap_new_n0(size, CalMessage);
+
+        if (buddy->messages != NULL)
+        {
+            memcpy(messages, buddy->messages, buddy->message_count * sizeof(CalMessage));
+            heap_delete_n(&buddy->messages, buddy->message_size, CalMessage);
+        }
+        buddy->messages = messages;
+        buddy->message_size = size;
+    }
+    message = &buddy->messages[buddy->message_count];
+    buddy->message_count += 1;
+    return message;
+}
+
+static void i_remove_buddies(Backend *backend, const uint32_t account)
+{
+    uint32_t kept = 0;
+    uint32_t i;
+
+    for (i = 0; i < backend->count; i += 1)
+    {
+        CalBuddy *buddy = &backend->buddies[i];
+
+        if (buddy->account == account)
+        {
+            if (buddy->messages != NULL)
+                heap_delete_n(&buddy->messages, buddy->message_size, CalMessage);
+        }
+        else
+        {
+            if (kept != i)
+                backend->buddies[kept] = *buddy;
+            kept += 1;
+        }
+    }
+    for (i = kept; i < backend->count; i += 1)
+        memset(&backend->buddies[i], 0, sizeof(backend->buddies[i]));
+    backend->count = kept;
+    backend->event_head = 0;
+    backend->event_tail = 0;
+}
+
+static Session *i_session(const Backend *backend, const uint32_t id)
+{
+    uint32_t i;
+
+    for (i = 0; i < backend->nsessions; i += 1)
+    {
+        if (backend->sessions[i].id == id)
+            return (Session *)&backend->sessions[i];
+    }
+    return NULL;
 }
 
 static void i_add_message(Backend *backend, const uint32_t index, const bool_t own,
@@ -83,7 +160,7 @@ static void i_add_message(Backend *backend, const uint32_t index, const bool_t o
 {
     CalBuddy *buddy;
     CalMessage *message;
-    char_t stamp[16];
+    Session *session;
     time_t now;
     struct tm *local;
 
@@ -91,35 +168,39 @@ static void i_add_message(Backend *backend, const uint32_t index, const bool_t o
         return;
 
     buddy = &backend->buddies[index];
-    if (buddy->message_count >= PHIRAP_MAX_MESSAGES)
+    message = i_new_message(buddy);
+    if (message == NULL)
         return;
 
     now = time(NULL);
     local = localtime(&now);
     if (local != NULL)
-        bstd_sprintf(stamp, sizeof(stamp), "%02d:%02d", local->tm_hour, local->tm_min);
+        bstd_sprintf(message->time, sizeof(message->time), "%02d:%02d", local->tm_hour,
+                     local->tm_min);
     else
-        bstd_sprintf(stamp, sizeof(stamp), "%s", "--:--");
-
-    message = &buddy->messages[buddy->message_count];
-    bstd_sprintf(message->time, sizeof(message->time), "%s", stamp);
+        bstd_sprintf(message->time, sizeof(message->time), "%s", "--:--");
     bstd_sprintf(message->sender, sizeof(message->sender), "%s", own ? "me" : buddy->name);
     bstd_sprintf(message->text, sizeof(message->text), "%s", text);
     message->own = own;
-    buddy->message_count += 1;
+    session = i_session(backend, buddy->account);
+    if (session != NULL)
+        session->dirty = TRUE;
 }
 
-static void i_push_event(Backend *backend, const uint32_t buddy,
+static void i_push_event(Backend *backend, Session *session, const uint32_t buddy,
                          const cal_event_type_t type, const char_t *text)
 {
+    CalEvent *event;
+
+    session->dirty = TRUE;
     if ((backend->event_tail + 1) % CAL_MAX_PENDING == backend->event_head)
         return;
 
-    backend->events[backend->event_tail].type = type;
-    backend->events[backend->event_tail].buddy = buddy;
-    bstd_sprintf(backend->events[backend->event_tail].text,
-                 sizeof(backend->events[backend->event_tail].text), "%s",
-                 text != NULL ? text : "");
+    event = &backend->events[backend->event_tail];
+    event->type = type;
+    event->buddy = buddy;
+    event->account = (uint32_t)(session - backend->sessions);
+    bstd_sprintf(event->text, sizeof(event->text), "%s", text != NULL ? text : "");
     backend->event_tail = (backend->event_tail + 1) % CAL_MAX_PENDING;
 }
 
@@ -190,12 +271,8 @@ static void i_normalize_account(CalAccount *account)
         bstd_sprintf(account->protocol, sizeof(account->protocol), "%s", "XMPP");
 }
 
-static const char_t *i_disconnected_text(const char_t *protocol)
-{
-    return i_is_telegram(protocol) == TRUE ? "Telegram not connected" : "XMPP not connected";
-}
-
-static uint32_t i_find_buddy(const Backend *backend, const char_t *handle)
+static uint32_t i_find_buddy(const Backend *backend, const uint32_t account,
+                             const char_t *handle)
 {
     char_t wanted[128];
     char_t current[128];
@@ -207,6 +284,8 @@ static uint32_t i_find_buddy(const Backend *backend, const char_t *handle)
     i_bare_handle(wanted, sizeof(wanted), handle);
     for (i = 0; i < backend->count; i += 1)
     {
+        if (backend->buddies[i].account != account)
+            continue;
         i_bare_handle(current, sizeof(current), backend->buddies[i].handle);
         if (i_same_handle(current, wanted) == TRUE)
             return i;
@@ -214,26 +293,28 @@ static uint32_t i_find_buddy(const Backend *backend, const char_t *handle)
     return PHIRAP_MAX_BUDDIES;
 }
 
-static void i_set_photo(Backend *backend, const char_t *handle, const char_t *path)
+static void i_set_photo(Backend *backend, Session *session, const char_t *handle,
+                        const char_t *path)
 {
-    uint32_t index = i_find_buddy(backend, handle);
+    uint32_t index = i_find_buddy(backend, session->id, handle);
 
     if (index >= PHIRAP_MAX_BUDDIES)
         return;
     bstd_sprintf(backend->buddies[index].photo, sizeof(backend->buddies[index].photo),
                  "%s", path);
-    backend->buddies[index].photo_version += 1;
-    i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "");
+    backend->buddies[index].photo_version = i_next_photo_version();
+    i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
 }
 
-static uint32_t i_contact(Backend *backend, const char_t *name, const char_t *jid,
-                          const cal_status_t status, const char_t *status_text)
+static uint32_t i_contact(Backend *backend, const Session *session, const char_t *name,
+                          const char_t *jid, const cal_status_t status,
+                          const char_t *status_text)
 {
     uint32_t index;
 
     if (jid == NULL || jid[0] == '\0')
         return PHIRAP_MAX_BUDDIES;
-    index = i_find_buddy(backend, jid);
+    index = i_find_buddy(backend, session->id, jid);
 
     if (index == PHIRAP_MAX_BUDDIES)
     {
@@ -241,7 +322,7 @@ static uint32_t i_contact(Backend *backend, const char_t *name, const char_t *ji
             return PHIRAP_MAX_BUDDIES;
         index = backend->count;
         backend->count += 1;
-        i_init_buddy(&backend->buddies[index], name, jid, status, status_text);
+        i_init_buddy(&backend->buddies[index], session->id, name, jid, status, status_text);
     }
     else
     {
@@ -256,80 +337,83 @@ static uint32_t i_contact(Backend *backend, const char_t *name, const char_t *ji
     return index;
 }
 
-static void i_poll_xmpp_events(Backend *backend)
+static void i_connection_changed(Backend *backend, Session *session, const char_t *text)
+{
+    bstd_sprintf(session->note, sizeof(session->note), "%s", text);
+    i_push_event(backend, session, 0, ekCAL_EVENT_CONNECTION, text);
+}
+
+static void i_poll_xmpp_events(Backend *backend, Session *session)
 {
     CalXmppEvent event;
 
-    while (cal_xmpp_pop_event(backend->xmpp, &event) == TRUE)
+    while (cal_xmpp_pop_event(session->xmpp, &event) == TRUE)
     {
         if (event.type == ekCAL_XMPP_EVENT_CONTACT)
         {
-            uint32_t index = i_contact(backend, event.name, event.jid, event.status, "");
+            uint32_t index = i_contact(backend, session, event.name, event.jid, event.status, "");
             if (index < PHIRAP_MAX_BUDDIES)
-                i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "Contact list updated");
+                i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "Contact list updated");
         }
         else if (event.type == ekCAL_XMPP_EVENT_PHOTO)
         {
-            i_set_photo(backend, event.jid, event.text);
+            i_set_photo(backend, session, event.jid, event.text);
         }
         else if (event.type == ekCAL_XMPP_EVENT_PRESENCE)
         {
-            uint32_t index = i_contact(backend, "", event.jid, event.status, event.text);
+            uint32_t index = i_contact(backend, session, "", event.jid, event.status, event.text);
             if (index < PHIRAP_MAX_BUDDIES)
-                i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "Presence updated");
+                i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "Presence updated");
         }
         else if (event.type == ekCAL_XMPP_EVENT_MESSAGE)
         {
-            uint32_t index = i_contact(backend, "", event.jid, ekCAL_AVAILABLE, "");
+            uint32_t index = i_contact(backend, session, "", event.jid, ekCAL_AVAILABLE, "");
             if (index < PHIRAP_MAX_BUDDIES)
             {
                 i_add_message(backend, index, FALSE, event.text);
-                i_push_event(backend, index, ekCAL_EVENT_MESSAGE, "Message received");
+                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, "Message received");
             }
         }
         else if (event.type == ekCAL_XMPP_EVENT_CONNECTION)
         {
-            bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s", event.text);
-            i_push_event(backend, 0, ekCAL_EVENT_CONNECTION, event.text);
+            i_connection_changed(backend, session, event.text);
         }
     }
 }
 
-static void i_poll_telegram_events(Backend *backend)
+static void i_poll_telegram_events(Backend *backend, Session *session)
 {
     CalTelegramEvent event;
 
-    while (cal_telegram_pop_event(backend->telegram, &event) == TRUE)
+    while (cal_telegram_pop_event(session->telegram, &event) == TRUE)
     {
         if (event.type == ekCAL_TG_EVENT_CONTACT)
         {
-            uint32_t index = i_contact(backend, event.name, event.jid, ekCAL_AVAILABLE, "");
+            uint32_t index = i_contact(backend, session, event.name, event.jid, ekCAL_AVAILABLE, "");
             if (index < PHIRAP_MAX_BUDDIES)
             {
                 if (event.name[0] != '\0')
                     bstd_sprintf(backend->buddies[index].name,
                                  sizeof(backend->buddies[index].name), "%s", event.name);
-                i_push_event(backend, index, ekCAL_EVENT_CONTACTS, "Contact list updated");
+                i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "Contact list updated");
             }
         }
         else if (event.type == ekCAL_TG_EVENT_PHOTO)
         {
-            i_set_photo(backend, event.jid, event.text);
+            i_set_photo(backend, session, event.jid, event.text);
         }
         else if (event.type == ekCAL_TG_EVENT_MESSAGE)
         {
-            uint32_t index = i_contact(backend, "", event.jid, ekCAL_AVAILABLE, "");
+            uint32_t index = i_contact(backend, session, "", event.jid, ekCAL_AVAILABLE, "");
             if (index < PHIRAP_MAX_BUDDIES)
             {
                 i_add_message(backend, index, FALSE, event.text);
-                i_push_event(backend, index, ekCAL_EVENT_MESSAGE, "Message received");
+                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, "Message received");
             }
         }
         else if (event.type == ekCAL_TG_EVENT_CONNECTION)
         {
-            bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                         event.text);
-            i_push_event(backend, 0, ekCAL_EVENT_CONNECTION, event.text);
+            i_connection_changed(backend, session, event.text);
         }
     }
 }
@@ -1310,119 +1394,26 @@ static bool_t i_load_account_store(AccountStore *store)
     return TRUE;
 }
 
-static bool_t i_apply_account(Backend *backend, const CalAccount *account)
+static void i_fill_store(const Backend *backend, AccountStore *store)
 {
-    if (backend == NULL || account == NULL)
-        return FALSE;
+    uint32_t i;
 
-    cal_xmpp_disconnect(backend->xmpp);
-    cal_telegram_disconnect(backend->telegram);
-
-    bstd_sprintf(backend->account_name, sizeof(backend->account_name), "%s", account->name);
-    bstd_sprintf(backend->account_marker, sizeof(backend->account_marker), "%s", account->name);
-    bstd_sprintf(backend->protocol, sizeof(backend->protocol), "%s",
-                 i_protocol_name(account->protocol));
-    bstd_sprintf(backend->jid, sizeof(backend->jid), "%s", account->jid);
-    bstd_sprintf(backend->password, sizeof(backend->password), "%s", account->password);
-    bstd_sprintf(backend->server, sizeof(backend->server), "%s", account->server);
-    if (i_is_telegram(account->protocol) == TRUE)
-        i_baked_credentials(backend->api_id, sizeof(backend->api_id),
-                            backend->api_hash, sizeof(backend->api_hash));
-    else
-    {
-        backend->api_id[0] = '\0';
-        backend->api_hash[0] = '\0';
-    }
-    backend->auto_connect = account->auto_connect;
-    bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                 i_disconnected_text(backend->protocol));
-    return TRUE;
+    memset(store, 0, sizeof(*store));
+    for (i = 0; i < backend->nsessions; i += 1)
+        store->accounts[i] = backend->sessions[i].account;
+    store->count = backend->nsessions;
+    bstd_sprintf(store->active, sizeof(store->active), "%s", backend->active);
+    if (i_find_account(store, store->active) == PHIRAP_MAX_ACCOUNTS)
+        bstd_sprintf(store->active, sizeof(store->active), "%s",
+                     store->count > 0 ? store->accounts[0].name : "");
 }
 
-static bool_t i_apply_active_account(Backend *backend)
+static bool_t i_save_accounts(Backend *backend)
 {
     AccountStore store;
-    uint32_t index;
 
-    if (backend == NULL || i_load_account_store(&store) == FALSE)
-        return FALSE;
-    if (store.count == 0)
-    {
-        bstd_sprintf(backend->account_name, sizeof(backend->account_name), "%s", "Me");
-        backend->account_marker[0] = '\0';
-        bstd_sprintf(backend->protocol, sizeof(backend->protocol), "%s", "XMPP");
-        backend->jid[0] = '\0';
-        backend->password[0] = '\0';
-        backend->server[0] = '\0';
-        backend->api_id[0] = '\0';
-        backend->api_hash[0] = '\0';
-        backend->auto_connect = FALSE;
-        return TRUE;
-    }
-    index = i_find_account(&store, store.active);
-    if (index == PHIRAP_MAX_ACCOUNTS)
-        index = 0;
-    return i_apply_account(backend, &store.accounts[index]);
-}
-
-bool_t cal_backend_apply_active(Backend *backend)
-{
-    return i_apply_active_account(backend);
-}
-
-static bool_t i_save_active_account(const Backend *backend)
-{
-    AccountStore store;
-    CalAccount account;
-    uint32_t index;
-
-    if (backend == NULL || i_load_account_store(&store) == FALSE)
-        return FALSE;
-
-    memset(&account, 0, sizeof(account));
-    bstd_sprintf(account.name, sizeof(account.name), "%s", backend->account_marker);
-    bstd_sprintf(account.protocol, sizeof(account.protocol), "%s", backend->protocol);
-    i_normalize_account(&account);
-    if (account.name[0] == '\0')
-        i_account_default_name(&account, account.name, sizeof(account.name));
-
-    index = i_find_account(&store, account.name);
-    if (index == PHIRAP_MAX_ACCOUNTS && backend->account_marker[0] == '\0')
-        index = i_find_account(&store, store.active);
-
-    bstd_sprintf(account.jid, sizeof(account.jid), "%s", backend->jid);
-    bstd_sprintf(account.password, sizeof(account.password), "%s", backend->password);
-    bstd_sprintf(account.server, sizeof(account.server), "%s", backend->server);
-    if (index != PHIRAP_MAX_ACCOUNTS
-        && i_is_telegram(store.accounts[index].protocol) == i_is_telegram(account.protocol))
-    {
-        const CalAccount *saved = &store.accounts[index];
-
-        if (account.jid[0] == '\0')
-            bstd_sprintf(account.jid, sizeof(account.jid), "%s", saved->jid);
-        if (account.password[0] == '\0')
-            bstd_sprintf(account.password, sizeof(account.password), "%s", saved->password);
-        if (account.server[0] == '\0')
-            bstd_sprintf(account.server, sizeof(account.server), "%s", saved->server);
-    }
-    account.auto_connect = backend->auto_connect;
-
-    if (index == PHIRAP_MAX_ACCOUNTS && store.count < PHIRAP_MAX_ACCOUNTS)
-    {
-        store.accounts[store.count] = account;
-        index = store.count;
-        store.count += 1;
-    }
-    else if (index == PHIRAP_MAX_ACCOUNTS)
-    {
-        return FALSE;
-    }
-    else
-    {
-        store.accounts[index] = account;
-    }
-
-    bstd_sprintf(store.active, sizeof(store.active), "%s", account.name);
+    i_fill_store(backend, &store);
+    bstd_sprintf(backend->active, sizeof(backend->active), "%s", store.active);
     return i_save_account_store(&store);
 }
 
@@ -1451,27 +1442,275 @@ static void i_write_string(FILE *file, const char_t *prefix, const char_t *text)
     fputs("|\n", file);
 }
 
+static bool_t i_store_session(const Backend *backend, const Session *session)
+{
+    char_t path[1200];
+    FILE *file;
+    uint32_t count = 0;
+    uint32_t i;
+    uint32_t j;
+
+    if (i_state_path(path, (uint32_t)sizeof(path), session->account.name,
+                     session->account.protocol) == FALSE)
+        return FALSE;
+
+    file = fopen(path, "wb");
+    if (file == NULL)
+        return FALSE;
+#if !defined(_WIN32)
+    chmod(path, 0600);
+#endif
+
+    for (i = 0; i < backend->count; i += 1)
+    {
+        if (backend->buddies[i].account == session->id)
+            count += 1;
+    }
+
+    i_write_string(file, "K|", session->account.name);
+    i_write_string(file, "T|", session->account.protocol);
+    i_write_string(file, "J|", session->account.jid);
+    fprintf(file, "S|%u|", (unsigned)backend->status);
+    i_write_escaped(file, backend->status_text);
+    fputs("|\n", file);
+    fprintf(file, "N|%u|\n", (unsigned)count);
+
+    for (i = 0; i < backend->count; i += 1)
+    {
+        const CalBuddy *buddy = &backend->buddies[i];
+
+        if (buddy->account != session->id)
+            continue;
+        fputs("B|", file);
+        i_write_escaped(file, buddy->name);
+        fputc('|', file);
+        i_write_escaped(file, buddy->handle);
+        fputc('|', file);
+        fprintf(file, "%u|", (unsigned)buddy->status);
+        i_write_escaped(file, buddy->status_text);
+        fprintf(file, "|%u|\n", (unsigned)buddy->message_count);
+
+        for (j = 0; j < buddy->message_count; j += 1)
+        {
+            const CalMessage *message = &buddy->messages[j];
+
+            fputs("M|", file);
+            i_write_escaped(file, message->time);
+            fputc('|', file);
+            i_write_escaped(file, message->sender);
+            fprintf(file, "|%u|", message->own ? 1u : 0u);
+            i_write_escaped(file, message->text);
+            fputs("|\n", file);
+        }
+    }
+
+    return fclose(file) == 0 ? TRUE : FALSE;
+}
+
+static void i_restore_session(Backend *backend, const Session *session, const bool_t with_status)
+{
+    char_t path[1200];
+    char_t line[CAL_LINE_MAX];
+    char_t fields[8][CAL_FIELD_MAX];
+    CalBuddy *buddy = NULL;
+    bool_t own_file = FALSE;
+    FILE *file;
+
+    if (i_state_path(path, (uint32_t)sizeof(path), session->account.name,
+                     session->account.protocol) == FALSE)
+        return;
+
+    file = fopen(path, "rb");
+    if (file == NULL)
+        return;
+
+    while (fgets(line, sizeof(line), file) != NULL)
+    {
+        uint32_t nfields;
+
+        i_strip_eol(line);
+        nfields = i_split_fields(line, fields, 8);
+        if (nfields < 2)
+            continue;
+
+        if (strcmp(fields[0], "J") == 0)
+        {
+            own_file = i_same_handle(fields[1], session->account.jid);
+        }
+        else if (strcmp(fields[0], "S") == 0 && nfields >= 4)
+        {
+            if (with_status == TRUE)
+            {
+                backend->status = i_parse_status(fields[1]);
+                bstd_sprintf(backend->status_text, sizeof(backend->status_text), "%s",
+                             strcmp(fields[2], "Available with Calantas") == 0 ? "Available with Phirap" : fields[2]);
+            }
+        }
+        else if (strcmp(fields[0], "B") == 0 && nfields >= 7)
+        {
+            buddy = NULL;
+            if (own_file == FALSE || fields[2][0] == '\0' || backend->count >= CAL_MAX_BUDDIES)
+                continue;
+            buddy = &backend->buddies[backend->count];
+            i_init_buddy(buddy, session->id, fields[1][0] != '\0' ? fields[1] : fields[2],
+                         fields[2], i_parse_status(fields[3]), fields[4]);
+            backend->count += 1;
+        }
+        else if (strcmp(fields[0], "M") == 0 && nfields >= 6)
+        {
+            CalMessage *message;
+
+            if (buddy == NULL || fields[2][0] == '\0' || fields[4][0] == '\0')
+                continue;
+            message = i_new_message(buddy);
+            if (message == NULL)
+                continue;
+            bstd_sprintf(message->time, sizeof(message->time), "%s", fields[1]);
+            bstd_sprintf(message->sender, sizeof(message->sender), "%s", fields[2]);
+            message->own = strcmp(fields[3], "1") == 0 ? TRUE : FALSE;
+            bstd_sprintf(message->text, sizeof(message->text), "%s", fields[4]);
+        }
+    }
+
+    fclose(file);
+}
+
+static Session *i_add_session(Backend *backend, const CalAccount *account)
+{
+    Session *session;
+
+    if (backend->nsessions >= PHIRAP_MAX_ACCOUNTS)
+        return NULL;
+    session = &backend->sessions[backend->nsessions];
+    memset(session, 0, sizeof(*session));
+    backend->next_id += 1;
+    session->id = backend->next_id;
+    session->account = *account;
+    bstd_sprintf(session->note, sizeof(session->note), "%s", "Off");
+    backend->nsessions += 1;
+    return session;
+}
+
+static bool_t i_session_online(const Session *session)
+{
+    if (session->wanted == FALSE)
+        return FALSE;
+    if (i_is_telegram(session->account.protocol) == TRUE)
+        return session->telegram != NULL ? cal_telegram_is_connected(session->telegram) : FALSE;
+    return session->xmpp != NULL ? cal_xmpp_is_connected(session->xmpp) : FALSE;
+}
+
+static void i_session_stop(Session *session)
+{
+    session->wanted = FALSE;
+    if (session->xmpp != NULL)
+        cal_xmpp_disconnect(session->xmpp);
+    if (session->telegram != NULL)
+        cal_telegram_disconnect(session->telegram);
+    bstd_sprintf(session->note, sizeof(session->note), "%s", "Off");
+}
+
+static void i_session_close(Session *session)
+{
+    i_session_stop(session);
+    if (session->xmpp != NULL)
+        cal_xmpp_destroy(&session->xmpp);
+    if (session->telegram != NULL)
+        cal_telegram_destroy(&session->telegram);
+}
+
+static bool_t i_session_fail(Session *session, const char_t *note)
+{
+    session->wanted = FALSE;
+    bstd_sprintf(session->note, sizeof(session->note), "%s", note);
+    return FALSE;
+}
+
+static bool_t i_session_connect(const Backend *backend, Session *session)
+{
+    const CalAccount *account = &session->account;
+
+    i_session_stop(session);
+    session->paused = FALSE;
+    if (account->jid[0] == '\0')
+        return i_session_fail(session, "This account has no address yet");
+
+    if (i_is_telegram(account->protocol) == TRUE)
+    {
+        char_t api_id[32];
+        char_t api_hash[64];
+
+        if (cal_telegram_available() == FALSE)
+            return i_session_fail(session, "Telegram support is not available in this build");
+        i_baked_credentials(api_id, sizeof(api_id), api_hash, sizeof(api_hash));
+        if (api_id[0] == '\0' || api_hash[0] == '\0')
+            return i_session_fail(session, "This build has no Telegram app credentials");
+        if (session->telegram == NULL)
+            session->telegram = cal_telegram_create();
+        cal_telegram_set_status(session->telegram, backend->status, backend->status_text);
+        if (cal_telegram_connect(session->telegram, account->jid, account->password,
+                                 api_id, api_hash) == FALSE)
+            return i_session_fail(session, "Telegram connection could not start");
+    }
+    else
+    {
+        if (cal_xmpp_available() == FALSE)
+            return i_session_fail(session, "XMPP support is not available in this build");
+        if (account->password[0] == '\0')
+            return i_session_fail(session, "This account needs a password");
+        if (session->xmpp == NULL)
+            session->xmpp = cal_xmpp_create();
+        cal_xmpp_set_status(session->xmpp, backend->status, backend->status_text);
+        if (cal_xmpp_connect(session->xmpp, account->jid, account->password,
+                             account->server) == FALSE)
+            return i_session_fail(session, "XMPP connection could not start");
+    }
+
+    session->wanted = TRUE;
+    bstd_sprintf(session->note, sizeof(session->note), "%s", "Connecting...");
+    return TRUE;
+}
+
 Backend *cal_backend_create(void)
 {
     Backend *backend = heap_new0(Backend);
+    AccountStore store;
+    uint32_t i;
 
     i_move_old_config();
-    backend->xmpp = cal_xmpp_create();
-    backend->telegram = cal_telegram_create();
     backend->status = ekCAL_AVAILABLE;
     bstd_sprintf(backend->status_text, sizeof(backend->status_text), "%s", "Available with Phirap");
-    bstd_sprintf(backend->account_name, sizeof(backend->account_name), "%s", "Me");
-    i_apply_active_account(backend);
+    if (i_load_account_store(&store) == TRUE)
+    {
+        bstd_sprintf(backend->active, sizeof(backend->active), "%s", store.active);
+        for (i = 0; i < store.count; i += 1)
+        {
+            Session *session = i_add_session(backend, &store.accounts[i]);
+
+            if (session != NULL)
+                i_restore_session(backend, session,
+                                  strcmp(session->account.name, store.active) == 0 ? TRUE : FALSE);
+        }
+    }
     return backend;
 }
 
 void cal_backend_destroy(Backend **backend)
 {
+    uint32_t i;
+
     if (backend == NULL || *backend == NULL)
         return;
 
-    cal_xmpp_destroy(&(*backend)->xmpp);
-    cal_telegram_destroy(&(*backend)->telegram);
+    for (i = 0; i < (*backend)->nsessions; i += 1)
+        i_session_close(&(*backend)->sessions[i]);
+    for (i = 0; i < (*backend)->count; i += 1)
+    {
+        CalBuddy *buddy = &(*backend)->buddies[i];
+
+        if (buddy->messages != NULL)
+            heap_delete_n(&buddy->messages, buddy->message_size, CalMessage);
+    }
     heap_delete(backend, Backend);
 }
 
@@ -1483,102 +1722,6 @@ bool_t cal_backend_xmpp_available(void)
 bool_t cal_backend_telegram_available(void)
 {
     return cal_telegram_available();
-}
-
-bool_t cal_backend_connect(Backend *backend, const char_t *protocol, const char_t *jid,
-                           const char_t *password, const char_t *server,
-                           const char_t *api_id, const char_t *api_hash)
-{
-    char_t own_jid[128];
-    char_t own_password[128];
-    char_t own_server[128];
-    char_t own_id[32];
-    char_t own_hash[64];
-    char_t baked_id[32];
-    char_t baked_hash[64];
-    const char_t *effective_id;
-    const char_t *effective_hash;
-    bool_t telegram;
-
-    if (backend == NULL || jid == NULL || jid[0] == '\0')
-        return FALSE;
-
-    bstd_sprintf(own_jid, sizeof(own_jid), "%s", jid);
-    bstd_sprintf(own_password, sizeof(own_password), "%s", password != NULL ? password : "");
-    bstd_sprintf(own_server, sizeof(own_server), "%s", server != NULL ? server : "");
-    bstd_sprintf(own_id, sizeof(own_id), "%s", api_id != NULL ? api_id : "");
-    bstd_sprintf(own_hash, sizeof(own_hash), "%s", api_hash != NULL ? api_hash : "");
-    jid = own_jid;
-    password = own_password;
-    server = own_server;
-    api_id = own_id;
-    api_hash = own_hash;
-
-    telegram = i_is_telegram(protocol);
-    if (telegram == FALSE && (password == NULL || password[0] == '\0'))
-        return FALSE;
-    if (telegram == TRUE && cal_backend_telegram_available() == FALSE)
-    {
-        bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                     "Telegram support is not available in this build");
-        return FALSE;
-    }
-    i_baked_credentials(baked_id, sizeof(baked_id), baked_hash, sizeof(baked_hash));
-    effective_id = api_id != NULL && api_id[0] != '\0' ? api_id : baked_id;
-    effective_hash = api_hash != NULL && api_hash[0] != '\0' ? api_hash : baked_hash;
-    if (telegram == TRUE && (effective_id[0] == '\0' || effective_hash[0] == '\0'))
-    {
-        bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                     "This build has no Telegram app credentials");
-        return FALSE;
-    }
-
-    bstd_sprintf(backend->protocol, sizeof(backend->protocol), "%s",
-                 i_protocol_name(protocol));
-    bstd_sprintf(backend->jid, sizeof(backend->jid), "%s", jid);
-    bstd_sprintf(backend->server, sizeof(backend->server), "%s",
-                 server != NULL ? server : "");
-    bstd_sprintf(backend->password, sizeof(backend->password), "%s",
-                 password != NULL ? password : "");
-    if (telegram == TRUE)
-    {
-        bstd_sprintf(backend->api_id, sizeof(backend->api_id), "%s", effective_id);
-        bstd_sprintf(backend->api_hash, sizeof(backend->api_hash), "%s", effective_hash);
-    }
-    else
-    {
-        backend->api_id[0] = '\0';
-        backend->api_hash[0] = '\0';
-    }
-
-    i_save_active_account(backend);
-    cal_backend_store(backend);
-
-    if (telegram == TRUE)
-    {
-        cal_xmpp_disconnect(backend->xmpp);
-        if (cal_telegram_connect(backend->telegram, jid, password,
-                                 effective_id, effective_hash) == FALSE)
-        {
-            bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                         "Telegram connection could not start");
-            return FALSE;
-        }
-        bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                     "Connecting to Telegram");
-        return TRUE;
-    }
-
-    cal_telegram_disconnect(backend->telegram);
-    if (cal_xmpp_connect(backend->xmpp, jid, password, server) == FALSE)
-    {
-        bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                     "XMPP connection could not start");
-        return FALSE;
-    }
-    bstd_sprintf(backend->connection_text, sizeof(backend->connection_text),
-                 "Connecting to %s", jid);
-    return TRUE;
 }
 
 bool_t cal_backend_test_connection(const char_t *jid, const char_t *password,
@@ -1634,13 +1777,38 @@ CalLogin *cal_backend_login_start(Backend *backend, const char_t *identity)
 {
     char_t api_id[32];
     char_t api_hash[64];
+    uint32_t i;
 
     if (backend == NULL || identity == NULL || identity[0] == '\0')
         return NULL;
-    if (i_is_telegram(backend->protocol) == TRUE && strcmp(backend->jid, identity) == 0)
-        cal_telegram_disconnect(backend->telegram);
+    for (i = 0; i < backend->nsessions; i += 1)
+    {
+        Session *session = &backend->sessions[i];
+
+        if (i_is_telegram(session->account.protocol) == TRUE
+            && strcmp(session->account.jid, identity) == 0)
+        {
+            bool_t resume = session->wanted == TRUE || session->paused == TRUE ? TRUE : FALSE;
+
+            i_session_stop(session);
+            session->paused = resume;
+        }
+    }
     i_baked_credentials(api_id, sizeof(api_id), api_hash, sizeof(api_hash));
     return cal_telegram_login_start(identity, api_id, api_hash);
+}
+
+void cal_backend_login_resume(Backend *backend)
+{
+    uint32_t i;
+
+    if (backend == NULL)
+        return;
+    for (i = 0; i < backend->nsessions; i += 1)
+    {
+        if (backend->sessions[i].paused == TRUE)
+            i_session_connect(backend, &backend->sessions[i]);
+    }
 }
 
 cal_login_state_t cal_backend_login_state(CalLogin *login, char_t *note, const uint32_t size)
@@ -1659,20 +1827,6 @@ void cal_backend_login_close(CalLogin **login)
         cal_telegram_destroy(login);
 }
 
-bool_t cal_backend_is_connected(const Backend *backend)
-{
-    if (backend == NULL)
-        return FALSE;
-    if (i_is_telegram(backend->protocol) == TRUE)
-        return cal_telegram_is_connected(backend->telegram);
-    return cal_xmpp_is_connected(backend->xmpp);
-}
-
-const char_t *cal_backend_connection_text(const Backend *backend)
-{
-    return backend != NULL ? backend->connection_text : "";
-}
-
 uint32_t cal_backend_buddy_count(const Backend *backend)
 {
     return backend != NULL ? backend->count : 0;
@@ -1685,50 +1839,77 @@ const CalBuddy *cal_backend_buddy(const Backend *backend, const uint32_t index)
     return &backend->buddies[index];
 }
 
-bool_t cal_backend_add_buddy(Backend *backend, const char_t *name, const char_t *handle)
+cal_status_t cal_backend_buddy_status(const Backend *backend, const uint32_t index)
 {
-    if (backend == NULL || name == NULL || name[0] == '\0')
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+    const Session *session = buddy != NULL ? i_session(backend, buddy->account) : NULL;
+
+    if (session == NULL || i_session_online(session) == FALSE)
+        return ekCAL_OFFLINE;
+    return buddy->status;
+}
+
+uint32_t cal_backend_buddy_account(const Backend *backend, const uint32_t index)
+{
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+    const Session *session = buddy != NULL ? i_session(backend, buddy->account) : NULL;
+
+    return session != NULL ? (uint32_t)(session - backend->sessions) : PHIRAP_MAX_ACCOUNTS;
+}
+
+bool_t cal_backend_add_buddy(Backend *backend, const uint32_t account, const char_t *name,
+                             const char_t *handle)
+{
+    Session *session;
+    bool_t telegram;
+
+    if (backend == NULL || account >= backend->nsessions || name == NULL || name[0] == '\0')
         return FALSE;
     if (handle == NULL || handle[0] == '\0')
         return FALSE;
     if (backend->count >= CAL_MAX_BUDDIES)
         return FALSE;
-    if (i_find_buddy(backend, handle) != PHIRAP_MAX_BUDDIES)
+    session = &backend->sessions[account];
+    if (i_session_online(session) == FALSE
+        || i_find_buddy(backend, session->id, handle) != PHIRAP_MAX_BUDDIES)
         return FALSE;
 
-    if (i_is_telegram(backend->protocol) == TRUE)
+    telegram = i_is_telegram(session->account.protocol);
+    if (telegram == TRUE)
     {
-        cal_telegram_add_buddy(backend->telegram, handle, name);
-        i_init_buddy(&backend->buddies[backend->count], name, handle, ekCAL_AVAILABLE,
-                     "Telegram chat");
+        if (cal_telegram_add_buddy(session->telegram, handle, name) == FALSE)
+            return FALSE;
     }
-    else
+    else if (cal_xmpp_add_buddy(session->xmpp, handle, name) == FALSE)
     {
-        cal_xmpp_add_buddy(backend->xmpp, handle, name);
-        i_init_buddy(&backend->buddies[backend->count], name, handle, ekCAL_AVAILABLE,
-                     "XMPP buddy");
+        return FALSE;
     }
+    i_init_buddy(&backend->buddies[backend->count], session->id, name, handle, ekCAL_AVAILABLE,
+                 telegram == TRUE ? "Telegram chat" : "XMPP buddy");
     backend->count += 1;
+    session->dirty = TRUE;
     return TRUE;
 }
 
 bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *text)
 {
     const CalBuddy *buddy;
+    const Session *session;
 
     if (backend == NULL || index >= backend->count || text == NULL || text[0] == '\0')
         return FALSE;
 
     buddy = &backend->buddies[index];
-    if (buddy->status == ekCAL_OFFLINE)
+    session = i_session(backend, buddy->account);
+    if (session == NULL || i_session_online(session) == FALSE || buddy->status == ekCAL_OFFLINE)
         return FALSE;
 
-    if (i_is_telegram(backend->protocol) == TRUE)
+    if (i_is_telegram(session->account.protocol) == TRUE)
     {
-        if (cal_telegram_send(backend->telegram, buddy->handle, text) == FALSE)
+        if (cal_telegram_send(session->telegram, buddy->handle, text) == FALSE)
             return FALSE;
     }
-    else if (cal_xmpp_send(backend->xmpp, buddy->handle, text) == FALSE)
+    else if (cal_xmpp_send(session->xmpp, buddy->handle, text) == FALSE)
     {
         return FALSE;
     }
@@ -1755,18 +1936,27 @@ const CalMessage *cal_backend_message(const Backend *backend, const uint32_t ind
 
 bool_t cal_backend_set_status(Backend *backend, const cal_status_t status, const char_t *text)
 {
+    uint32_t i;
+
     if (backend == NULL)
         return FALSE;
 
     backend->status = status;
     if (text == NULL || text[0] == '\0')
         text = "No status message";
-    bstd_sprintf(backend->status_text, sizeof(backend->status_text), "%s", text);
+    if (text != backend->status_text)
+        bstd_sprintf(backend->status_text, sizeof(backend->status_text), "%s", text);
 
-    if (i_is_telegram(backend->protocol) == TRUE)
-        cal_telegram_set_status(backend->telegram, status, backend->status_text);
-    else
-        cal_xmpp_set_status(backend->xmpp, status, backend->status_text);
+    for (i = 0; i < backend->nsessions; i += 1)
+    {
+        Session *session = &backend->sessions[i];
+
+        if (session->telegram != NULL)
+            cal_telegram_set_status(session->telegram, status, backend->status_text);
+        if (session->xmpp != NULL)
+            cal_xmpp_set_status(session->xmpp, status, backend->status_text);
+        session->dirty = TRUE;
+    }
     return TRUE;
 }
 
@@ -1780,218 +1970,173 @@ const char_t *cal_backend_status_text(const Backend *backend)
     return backend != NULL ? backend->status_text : "";
 }
 
-bool_t cal_backend_set_account_name(Backend *backend, const char_t *name)
+uint32_t cal_backend_account_count(const Backend *backend)
 {
-    if (backend == NULL)
+    return backend != NULL ? backend->nsessions : 0;
+}
+
+const CalAccount *cal_backend_account(const Backend *backend, const uint32_t index)
+{
+    if (backend == NULL || index >= backend->nsessions)
+        return NULL;
+    return &backend->sessions[index].account;
+}
+
+cal_link_t cal_backend_account_link(const Backend *backend, const uint32_t index)
+{
+    if (backend == NULL || index >= backend->nsessions || backend->sessions[index].wanted == FALSE)
+        return ekCAL_LINK_OFF;
+    return i_session_online(&backend->sessions[index]) == TRUE ? ekCAL_LINK_ONLINE
+                                                               : ekCAL_LINK_CONNECTING;
+}
+
+const char_t *cal_backend_account_note(const Backend *backend, const uint32_t index)
+{
+    if (backend == NULL || index >= backend->nsessions)
+        return "";
+    return backend->sessions[index].note;
+}
+
+bool_t cal_backend_account_connect(Backend *backend, const uint32_t index)
+{
+    if (backend == NULL || index >= backend->nsessions)
         return FALSE;
-
-    if (name == NULL || name[0] == '\0')
-        name = "Me";
-    bstd_sprintf(backend->account_name, sizeof(backend->account_name), "%s", name);
-    return TRUE;
+    return i_session_connect(backend, &backend->sessions[index]);
 }
 
-const char_t *cal_backend_account_name(const Backend *backend)
+void cal_backend_account_disconnect(Backend *backend, const uint32_t index)
 {
-    return backend != NULL ? backend->account_name : "";
+    if (backend == NULL || index >= backend->nsessions)
+        return;
+    i_session_stop(&backend->sessions[index]);
+    backend->sessions[index].paused = FALSE;
 }
 
-const char_t *cal_backend_account_jid(const Backend *backend)
-{
-    return backend != NULL ? backend->jid : "";
-}
-
-const char_t *cal_backend_account_server(const Backend *backend)
-{
-    return backend != NULL ? backend->server : "";
-}
-
-const char_t *cal_backend_account_password(const Backend *backend)
-{
-    return backend != NULL ? backend->password : "";
-}
-
-const char_t *cal_backend_protocol(const Backend *backend)
-{
-    return backend != NULL ? backend->protocol : "XMPP";
-}
-
-const char_t *cal_backend_api_id(const Backend *backend)
-{
-    return backend != NULL ? backend->api_id : "";
-}
-
-const char_t *cal_backend_api_hash(const Backend *backend)
-{
-    return backend != NULL ? backend->api_hash : "";
-}
-
-bool_t cal_backend_set_auto_connect(Backend *backend, const bool_t auto_connect)
-{
-    if (backend == NULL)
-        return FALSE;
-    backend->auto_connect = auto_connect;
-    return TRUE;
-}
-
-bool_t cal_backend_auto_connect(const Backend *backend)
-{
-    return backend != NULL ? backend->auto_connect : FALSE;
-}
-
-uint32_t cal_backend_accounts(CalAccount *out, const uint32_t max)
-{
-    AccountStore store;
-    uint32_t count;
-    uint32_t i;
-
-    if (i_load_account_store(&store) == FALSE)
-        return 0;
-    count = store.count < max ? store.count : max;
-    if (out != NULL)
-    {
-        for (i = 0; i < count; i += 1)
-            out[i] = store.accounts[i];
-    }
-    return count;
-}
-
-bool_t cal_backend_account_get(const char_t *name, CalAccount *out)
-{
-    AccountStore store;
-    uint32_t index;
-
-    if (name == NULL || out == NULL || i_load_account_store(&store) == FALSE)
-        return FALSE;
-    index = i_find_account(&store, name);
-    if (index == PHIRAP_MAX_ACCOUNTS)
-        return FALSE;
-    *out = store.accounts[index];
-    return TRUE;
-}
-
-bool_t cal_backend_account_save(const CalAccount *account, const bool_t activate,
-                                char_t *out_name, const uint32_t out_size)
+uint32_t cal_backend_account_add(Backend *backend, const CalAccount *account)
 {
     AccountStore store;
     CalAccount copy;
+    Session *session;
 
-    if (account == NULL || i_load_account_store(&store) == FALSE)
-        return FALSE;
-    if (store.count >= PHIRAP_MAX_ACCOUNTS)
-        return FALSE;
+    if (backend == NULL || account == NULL || backend->nsessions >= PHIRAP_MAX_ACCOUNTS)
+        return PHIRAP_MAX_ACCOUNTS;
 
     copy = *account;
     i_prepare_account(&copy, NULL);
-    i_unique_account_name(&store, &copy, PHIRAP_MAX_ACCOUNTS,
-                          copy.name, sizeof(copy.name));
-    store.accounts[store.count] = copy;
-    store.count += 1;
-    if (activate == TRUE)
-        bstd_sprintf(store.active, sizeof(store.active), "%s", copy.name);
-    if (out_name != NULL && out_size > 0)
-        bstd_sprintf(out_name, out_size, "%s", copy.name);
-    return i_save_account_store(&store);
+    i_fill_store(backend, &store);
+    i_unique_account_name(&store, account->name[0] != '\0' ? account : &copy,
+                          PHIRAP_MAX_ACCOUNTS, copy.name, sizeof(copy.name));
+    session = i_add_session(backend, &copy);
+    if (session == NULL)
+        return PHIRAP_MAX_ACCOUNTS;
+    if (i_save_accounts(backend) == FALSE)
+    {
+        backend->nsessions -= 1;
+        memset(session, 0, sizeof(*session));
+        return PHIRAP_MAX_ACCOUNTS;
+    }
+    i_restore_session(backend, session, FALSE);
+    session->dirty = TRUE;
+    return backend->nsessions - 1;
 }
 
-bool_t cal_backend_account_replace(const char_t *old_name, const CalAccount *account,
-                                   const bool_t activate,
-                                   char_t *out_name, const uint32_t out_size)
+bool_t cal_backend_account_update(Backend *backend, const uint32_t index,
+                                  const CalAccount *account)
 {
     AccountStore store;
+    CalAccount before;
     CalAccount copy;
-    uint32_t index;
-    char_t old_saved_name[64];
+    CalAccount wanted;
+    Session *session;
 
-    if (old_name == NULL || account == NULL || i_load_account_store(&store) == FALSE)
+    if (backend == NULL || account == NULL || index >= backend->nsessions)
         return FALSE;
 
-    index = i_find_account(&store, old_name);
-    if (index == PHIRAP_MAX_ACCOUNTS && store.count >= PHIRAP_MAX_ACCOUNTS)
-        return FALSE;
-
-    bstd_sprintf(old_saved_name, sizeof(old_saved_name), "%s",
-                 index == PHIRAP_MAX_ACCOUNTS ? old_name : store.accounts[index].name);
+    session = &backend->sessions[index];
+    before = session->account;
     copy = *account;
     i_prepare_account(&copy, NULL);
-    i_unique_account_name(&store, &copy, index, copy.name, sizeof(copy.name));
+    wanted = copy;
+    i_fill_store(backend, &store);
+    i_unique_account_name(&store, &wanted, index, copy.name, sizeof(copy.name));
 
-    if (index == PHIRAP_MAX_ACCOUNTS)
+    session->account = copy;
+    if (strcmp(backend->active, before.name) == 0)
+        bstd_sprintf(backend->active, sizeof(backend->active), "%s", copy.name);
+    if (i_save_accounts(backend) == FALSE)
     {
-        store.accounts[store.count] = copy;
-        store.count += 1;
+        session->account = before;
+        return FALSE;
     }
-    else
+
+    if (i_same_handle(before.jid, copy.jid) == FALSE
+        || i_is_telegram(before.protocol) != i_is_telegram(copy.protocol))
     {
-        store.accounts[index] = copy;
+        i_session_close(session);
+        i_remove_buddies(backend, session->id);
     }
-    if (activate == TRUE || strcmp(store.active, old_saved_name) == 0)
-        bstd_sprintf(store.active, sizeof(store.active), "%s", copy.name);
-    if (out_name != NULL && out_size > 0)
-        bstd_sprintf(out_name, out_size, "%s", copy.name);
-    return i_save_account_store(&store);
+    else if (strcmp(before.name, copy.name) != 0)
+    {
+        char_t from[1200];
+        char_t to[1200];
+
+        if (i_state_path(from, sizeof(from), before.name, before.protocol) == TRUE
+            && i_state_path(to, sizeof(to), copy.name, copy.protocol) == TRUE
+            && i_file_exists(from) == TRUE && i_file_exists(to) == FALSE)
+            bfile_rename(from, to, NULL);
+    }
+    session->dirty = TRUE;
+    return TRUE;
 }
 
-bool_t cal_backend_account_delete(const char_t *name)
+bool_t cal_backend_account_delete(Backend *backend, const uint32_t index)
 {
     AccountStore store;
-    uint32_t index;
+    Session *session;
     uint32_t i;
 
-    if (name == NULL || i_load_account_store(&store) == FALSE)
-        return FALSE;
-    index = i_find_account(&store, name);
-    if (index == PHIRAP_MAX_ACCOUNTS)
+    if (backend == NULL || index >= backend->nsessions)
         return FALSE;
 
+    i_fill_store(backend, &store);
     for (i = index; i + 1 < store.count; i += 1)
         store.accounts[i] = store.accounts[i + 1];
     store.count -= 1;
-    memset(&store.accounts[store.count], 0, sizeof(store.accounts[store.count]));
-
-    if (store.count == 0)
-        store.active[0] = '\0';
-    else if (i_find_account(&store, store.active) == PHIRAP_MAX_ACCOUNTS)
-        bstd_sprintf(store.active, sizeof(store.active), "%s", store.accounts[0].name);
-    return i_save_account_store(&store);
-}
-
-const char_t *cal_backend_active_account(const Backend *backend)
-{
-    return backend != NULL ? backend->account_marker : "";
-}
-
-bool_t cal_backend_select_account(Backend *backend, const char_t *name)
-{
-    AccountStore store;
-    uint32_t index;
-
-    if (backend == NULL || name == NULL || i_load_account_store(&store) == FALSE)
-        return FALSE;
-    index = i_find_account(&store, name);
-    if (index == PHIRAP_MAX_ACCOUNTS)
-        return FALSE;
-
-    bstd_sprintf(store.active, sizeof(store.active), "%s", store.accounts[index].name);
+    if (i_find_account(&store, store.active) == PHIRAP_MAX_ACCOUNTS)
+        bstd_sprintf(store.active, sizeof(store.active), "%s",
+                     store.count > 0 ? store.accounts[0].name : "");
     if (i_save_account_store(&store) == FALSE)
         return FALSE;
 
-    if (i_apply_account(backend, &store.accounts[index]) == FALSE)
-        return FALSE;
-    backend->count = 0;
-    cal_backend_restore(backend);
+    session = &backend->sessions[index];
+    if (session->dirty == TRUE)
+        i_store_session(backend, session);
+    i_session_close(session);
+    i_remove_buddies(backend, session->id);
+    for (i = index; i + 1 < backend->nsessions; i += 1)
+        backend->sessions[i] = backend->sessions[i + 1];
+    backend->nsessions -= 1;
+    memset(&backend->sessions[backend->nsessions], 0, sizeof(Session));
+    bstd_sprintf(backend->active, sizeof(backend->active), "%s", store.active);
     return TRUE;
 }
 
 bool_t cal_backend_poll(Backend *backend, CalEvent *event)
 {
+    uint32_t i;
+
     if (backend == NULL || event == NULL)
         return FALSE;
 
-    if (i_is_telegram(backend->protocol) == TRUE)
-        i_poll_telegram_events(backend);
-    else
-        i_poll_xmpp_events(backend);
+    for (i = 0; i < backend->nsessions; i += 1)
+    {
+        Session *session = &backend->sessions[i];
+
+        if (session->telegram != NULL)
+            i_poll_telegram_events(backend, session);
+        if (session->xmpp != NULL)
+            i_poll_xmpp_events(backend, session);
+    }
 
     if (backend->event_head == backend->event_tail)
         return FALSE;
@@ -2001,146 +2146,25 @@ bool_t cal_backend_poll(Backend *backend, CalEvent *event)
     return TRUE;
 }
 
-bool_t cal_backend_store(const Backend *backend)
+bool_t cal_backend_store(Backend *backend)
 {
-    char_t path[1200];
-    FILE *file;
+    bool_t stored = TRUE;
     uint32_t i;
-    uint32_t j;
 
-    if (backend == NULL || i_state_path(path, (uint32_t)sizeof(path), backend->account_marker,
-                                        backend->protocol) == FALSE)
+    if (backend == NULL)
         return FALSE;
-
-    file = fopen(path, "wb");
-    if (file == NULL)
-        return FALSE;
-
-    i_write_string(file, "K|", backend->account_marker);
-    i_write_string(file, "T|", backend->protocol);
-    i_write_string(file, "J|", backend->jid);
-    i_write_string(file, "P|", backend->password);
-    i_write_string(file, "R|", backend->server);
-    fprintf(file, "C|%u|\n", backend->auto_connect == TRUE ? 1u : 0u);
-    i_write_string(file, "A|", backend->account_name);
-    fprintf(file, "S|%u|", (unsigned)backend->status);
-    i_write_escaped(file, backend->status_text);
-    fputs("|\n", file);
-    fprintf(file, "N|%u|\n", (unsigned)backend->count);
-
-    for (i = 0; i < backend->count; i += 1)
+    for (i = 0; i < backend->nsessions; i += 1)
     {
-        const CalBuddy *buddy = &backend->buddies[i];
+        Session *session = &backend->sessions[i];
 
-        fputs("B|", file);
-        i_write_escaped(file, buddy->name);
-        fputc('|', file);
-        i_write_escaped(file, buddy->handle);
-        fputc('|', file);
-        fprintf(file, "%u|", (unsigned)buddy->status);
-        i_write_escaped(file, buddy->status_text);
-        fprintf(file, "|%u|\n", (unsigned)buddy->message_count);
-
-        for (j = 0; j < buddy->message_count; j += 1)
-        {
-            const CalMessage *message = &buddy->messages[j];
-
-            fputs("M|", file);
-            i_write_escaped(file, message->time);
-            fputc('|', file);
-            i_write_escaped(file, message->sender);
-            fprintf(file, "|%u|", message->own ? 1u : 0u);
-            i_write_escaped(file, message->text);
-            fputs("|\n", file);
-        }
-    }
-
-    fclose(file);
-#if !defined(_WIN32)
-    chmod(path, 0600);
-#endif
-    return TRUE;
-}
-
-bool_t cal_backend_restore(Backend *backend)
-{
-    char_t path[1200];
-    char_t line[CAL_LINE_MAX];
-    char_t fields[8][CAL_FIELD_MAX];
-    FILE *file;
-
-    if (backend == NULL || i_state_path(path, (uint32_t)sizeof(path), backend->account_marker,
-                                        backend->protocol) == FALSE)
-        return FALSE;
-
-    file = fopen(path, "rb");
-    if (file == NULL)
-        return FALSE;
-
-    while (fgets(line, sizeof(line), file) != NULL)
-    {
-        uint32_t nfields;
-
-        i_strip_eol(line);
-        nfields = i_split_fields(line, fields, 8);
-        if (nfields < 2)
+        if (session->dirty == FALSE)
             continue;
-
-        if (strcmp(fields[0], "A") == 0 && nfields >= 3)
-        {
-            bstd_sprintf(backend->account_name, sizeof(backend->account_name), "%s", fields[1]);
-        }
-        else if (strcmp(fields[0], "S") == 0 && nfields >= 4)
-        {
-            backend->status = i_parse_status(fields[1]);
-            bstd_sprintf(backend->status_text, sizeof(backend->status_text), "%s",
-                         strcmp(fields[2], "Available with Calantas") == 0 ? "Available with Phirap" : fields[2]);
-        }
-        else if (strcmp(fields[0], "N") == 0 && nfields >= 3)
-        {
-            backend->count = 0;
-        }
-        else if (strcmp(fields[0], "B") == 0 && nfields >= 7)
-        {
-            CalBuddy *buddy;
-
-            if (backend->count >= CAL_MAX_BUDDIES)
-                continue;
-            if (fields[2][0] == '\0')
-                continue;
-            buddy = &backend->buddies[backend->count];
-            i_init_buddy(buddy, fields[1][0] != '\0' ? fields[1] : fields[2],
-                         fields[2], i_parse_status(fields[3]), fields[4]);
-            buddy->message_count = 0;
-            backend->count += 1;
-        }
-        else if (strcmp(fields[0], "M") == 0 && nfields >= 6)
-        {
-            CalBuddy *buddy;
-            CalMessage *message;
-
-            if (backend->count == 0)
-                continue;
-            if (fields[2][0] == '\0' || fields[4][0] == '\0')
-                continue;
-            buddy = &backend->buddies[backend->count - 1];
-            if (buddy->message_count >= PHIRAP_MAX_MESSAGES)
-                continue;
-            message = &buddy->messages[buddy->message_count];
-            bstd_sprintf(message->time, sizeof(message->time), "%s", fields[1]);
-            bstd_sprintf(message->sender, sizeof(message->sender), "%s", fields[2]);
-            message->own = strcmp(fields[3], "1") == 0 ? TRUE : FALSE;
-            bstd_sprintf(message->text, sizeof(message->text), "%s", fields[4]);
-            buddy->message_count += 1;
-        }
+        if (i_store_session(backend, session) == TRUE)
+            session->dirty = FALSE;
+        else
+            stored = FALSE;
     }
-
-    fclose(file);
-    i_apply_active_account(backend);
-    if (backend->jid[0] != '\0')
-        bstd_sprintf(backend->connection_text, sizeof(backend->connection_text), "%s",
-                     i_disconnected_text(backend->protocol));
-    return TRUE;
+    return stored;
 }
 
 static bool_t i_settings_path(char_t *out, const uint32_t size)

@@ -1,6 +1,7 @@
 #include "gui.h"
 
 #include "backend.h"
+#include "emotions.h"
 
 #include <nappgui.h>
 #include <core/coreall.h>
@@ -11,7 +12,7 @@
 #include <string.h>
 #include <time.h>
 
-#define CAL_MAX_CHATS PHIRAP_MAX_BUDDIES
+#define CAL_MAX_CHATS 64
 #define CAL_MAX_LOG_PANES (CAL_MAX_CHATS + 8)
 #define CAL_LOG_SIZE 16384
 #define CAL_LOG_HEIGHT 160
@@ -21,6 +22,10 @@
 #define CAL_PHOTO_MAX_BYTES 1048576
 #define CAL_PHOTO_MAX_SIDE 4096
 #define CAL_NO_ROW UINT32_MAX
+#define CAL_EMOTION_COLUMNS 9
+#define CAL_EMOTION_ROWS 6
+#define CAL_EMOTION_CELL 48
+#define CAL_EMOTION_SIZE 26
 
 typedef struct _chat_t Chat;
 typedef struct _account_t Account;
@@ -32,19 +37,23 @@ typedef struct _settingsform_t SettingsForm;
 typedef struct _protocolform_t ProtocolForm;
 typedef struct _telegramlogin_t TelegramLogin;
 typedef struct _telegramedit_t TelegramEdit;
+typedef struct _emotionform_t EmotionForm;
 
 static void i_build_menu(App *app);
+static void i_refresh_accounts_menu(App *app);
 static const char_t *i_protocol_name(const char_t *protocol);
+static uint32_t i_protocol_index(const char_t *protocol);
 
 struct _chat_t
 {
     App *app;
     Window *window;
+    View *header;
     TextView *text;
     Edit *input;
     uint32_t index;
+    uint32_t account;
     uint32_t rendered;
-    uint32_t emotion;
     char_t handle[128];
 };
 
@@ -60,8 +69,7 @@ struct _account_t
     Edit *status;
     Button *auto_connect;
     Label *result;
-    char_t original[64];
-    bool_t is_new;
+    uint32_t account;
     bool_t accepted;
 };
 
@@ -71,10 +79,9 @@ struct _accountmanager_t
     Window *window;
     TableView *table;
     Label *status;
-    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
-    char_t labels[PHIRAP_MAX_ACCOUNTS][80];
     uint32_t count;
     uint32_t selected;
+    uint32_t links;
 };
 
 struct _buddyform_t
@@ -83,6 +90,8 @@ struct _buddyform_t
     Window *window;
     Edit *name;
     Edit *handle;
+    PopUp *account_popup;
+    uint32_t account;
     bool_t accepted;
 };
 
@@ -142,9 +151,23 @@ struct _telegramedit_t
     Edit *name;
     Button *auto_connect;
     Label *result;
-    CalAccount account;
+    uint32_t account;
     bool_t accepted;
     bool_t login_again;
+};
+
+struct _emotionform_t
+{
+    Window *window;
+    View *view;
+    PopUp *groups;
+    Label *name;
+    Font *font;
+    char_t search[128];
+    uint32_t shown[CAL_EMOTIONS];
+    uint32_t count;
+    uint32_t hover;
+    uint32_t picked;
 };
 
 typedef struct _photo_t
@@ -176,10 +199,12 @@ struct _app_t
     Chat *chats[CAL_MAX_CHATS];
     Chat *focus_chat;
     TelegramLogin *login_form;
+    AccountManager *manager;
     LogPane panes[CAL_MAX_LOG_PANES];
     char_t log_text[CAL_LOG_SIZE];
     bool_t show_log;
-    bool_t was_connected;
+    uint32_t links;
+    uint32_t contacts[PHIRAP_MAX_ACCOUNTS];
     char_t status_note[256];
 };
 
@@ -514,34 +539,73 @@ static void i_mask_identity(const char_t *text, char_t *out, const uint32_t size
         bstd_sprintf(out, size, "%.3s***%s", text, text + length - 4);
 }
 
+static void i_account_label(const App *app, const uint32_t index, const bool_t masked,
+                            char_t *out, const uint32_t size)
+{
+    const CalAccount *account = cal_backend_account(app->backend, index);
+    char_t name[64];
+
+    out[0] = '\0';
+    if (account == NULL)
+        return;
+    if (masked == TRUE && account->name[0] == '+')
+        i_mask_identity(account->name, name, sizeof(name));
+    else
+        bstd_sprintf(name, sizeof(name), "%s", account->name);
+    bstd_sprintf(out, size, "%s (%s)", name, i_protocol_name(account->protocol));
+}
+
+static uint32_t i_links(const App *app)
+{
+    uint32_t count = cal_backend_account_count(app->backend);
+    uint32_t links = 0;
+    uint32_t i;
+
+    for (i = 0; i < count; i += 1)
+    {
+        if (cal_backend_account_link(app->backend, i) == ekCAL_LINK_ONLINE)
+            links |= 1u << i;
+    }
+    return links;
+}
+
 static void i_show_status(App *app, const char_t *text)
 {
     char_t combined[512];
-    const char_t *jid;
+    uint32_t count;
+    uint32_t online = 0;
     uint32_t status;
+    uint32_t i;
 
     cassert_no_null(app);
-    jid = cal_backend_account_jid(app->backend);
+    count = cal_backend_account_count(app->backend);
     status = (uint32_t)cal_backend_status(app->backend);
-    app->was_connected = cal_backend_is_connected(app->backend);
     if (text != app->status_note)
         bstd_sprintf(app->status_note, sizeof(app->status_note), "%s", text != NULL ? text : "");
 
-    if (jid == NULL || jid[0] == '\0')
+    for (i = 0; i < count; i += 1)
+    {
+        if (cal_backend_account_link(app->backend, i) == ekCAL_LINK_ONLINE)
+            online += 1;
+    }
+
+    if (count == 0)
     {
         bstd_sprintf(combined, sizeof(combined), "%s",
                      "No account yet.\nChoose Accounts > Add Account...");
     }
+    else if (count == 1)
+    {
+        char_t label[96];
+
+        i_account_label(app, 0, FALSE, label, sizeof(label));
+        bstd_sprintf(combined, sizeof(combined), "%s: %s\n%s", label,
+                     online == 1 ? "connected" : "not connected", app->status_note);
+    }
     else
     {
-        const char_t *name = cal_backend_active_account(app->backend);
-
-        if (name == NULL || name[0] == '\0')
-            name = cal_backend_account_name(app->backend);
-        bstd_sprintf(combined, sizeof(combined), "%s (%s): %s\n%s", name,
-                     i_protocol_name(cal_backend_protocol(app->backend)),
-                     app->was_connected == TRUE ? "connected" : "not connected",
-                     app->status_note);
+        bstd_sprintf(combined, sizeof(combined), "%u of %u accounts connected\n%s",
+                     (unsigned int)online, (unsigned int)count, app->status_note);
     }
     label_text(app->status, combined);
     if (popup_get_selected(app->status_popup) != status)
@@ -557,27 +621,28 @@ static void i_set_status(App *app, const char_t *text)
 static uint32_t i_chat_index(App *app, Chat *chat)
 {
     const CalBuddy *buddy;
+    uint32_t count = cal_backend_buddy_count(app->backend);
     uint32_t i;
 
     if (chat == NULL)
-        return CAL_MAX_CHATS;
+        return PHIRAP_MAX_BUDDIES;
 
-    if (chat->handle[0] != '\0')
+    buddy = cal_backend_buddy(app->backend, chat->index);
+    if (buddy != NULL && buddy->account == chat->account
+        && strcmp(buddy->handle, chat->handle) == 0)
+        return chat->index;
+
+    for (i = 0; i < count; i += 1)
     {
-        for (i = 0; i < cal_backend_buddy_count(app->backend); i += 1)
+        buddy = cal_backend_buddy(app->backend, i);
+        if (buddy != NULL && buddy->account == chat->account
+            && strcmp(buddy->handle, chat->handle) == 0)
         {
-            buddy = cal_backend_buddy(app->backend, i);
-            if (buddy != NULL && strcmp(buddy->handle, chat->handle) == 0)
-            {
-                chat->index = i;
-                return i;
-            }
+            chat->index = i;
+            return i;
         }
     }
-
-    if (chat->index < cal_backend_buddy_count(app->backend))
-        return chat->index;
-    return CAL_MAX_CHATS;
+    return PHIRAP_MAX_BUDDIES;
 }
 
 static void i_remove_chat(App *app, Chat *chat)
@@ -596,6 +661,18 @@ static void i_remove_chat(App *app, Chat *chat)
             heap_delete(&app->chats[i], Chat);
             return;
         }
+    }
+}
+
+static void i_close_lost_chats(App *app)
+{
+    uint32_t i;
+
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        if (app->chats[i] != NULL
+            && i_chat_index(app, app->chats[i]) >= PHIRAP_MAX_BUDDIES)
+            i_remove_chat(app, app->chats[i]);
     }
 }
 
@@ -626,16 +703,22 @@ static bool_t i_contains_ci(const char_t *haystack, const char_t *needle)
 
 static void i_rebuild_rows(App *app)
 {
-    uint32_t i;
-    uint32_t count = 0;
+    uint32_t accounts = cal_backend_account_count(app->backend);
     uint32_t total = cal_backend_buddy_count(app->backend);
+    uint32_t selected = PHIRAP_MAX_BUDDIES;
+    uint32_t count = 0;
+    uint32_t account;
+    uint32_t i;
 
     if (app->rows != NULL)
     {
+        if (app->selected < app->nrows)
+            selected = app->rows[app->selected];
         free(app->rows);
         app->rows = NULL;
     }
     app->nrows = 0;
+    app->selected = CAL_NO_ROW;
 
     if (total == 0)
         return;
@@ -647,14 +730,25 @@ static void i_rebuild_rows(App *app)
         return;
     }
 
-    for (i = 0; i < total; i += 1)
+    for (account = 0; account < accounts; account += 1)
     {
-        const CalBuddy *buddy = cal_backend_buddy(app->backend, i);
-        if (app->show_offline == FALSE && buddy->status == ekCAL_OFFLINE)
-            continue;
-        if (app->search[0] == '\0' || i_contains_ci(buddy->name, app->search) ||
-            i_contains_ci(buddy->handle, app->search))
-            app->rows[count++] = i;
+        for (i = 0; i < total; i += 1)
+        {
+            const CalBuddy *buddy = cal_backend_buddy(app->backend, i);
+
+            if (cal_backend_buddy_account(app->backend, i) != account)
+                continue;
+            if (app->show_offline == FALSE
+                && cal_backend_buddy_status(app->backend, i) == ekCAL_OFFLINE)
+                continue;
+            if (app->search[0] == '\0' || i_contains_ci(buddy->name, app->search) ||
+                i_contains_ci(buddy->handle, app->search))
+            {
+                if (i == selected)
+                    app->selected = count;
+                app->rows[count++] = i;
+            }
+        }
     }
 
     app->nrows = count;
@@ -806,6 +900,7 @@ static void i_list_tooltip(App *app)
 {
     const CalBuddy *buddy = i_row_buddy(app, app->hover);
     char_t text[640];
+    char_t label[96];
     uint32_t count;
     uint32_t n;
 
@@ -814,11 +909,11 @@ static void i_list_tooltip(App *app)
         view_tooltip(app->list, NULL);
         return;
     }
-    n = bstd_sprintf(text, sizeof(text), "%s\nAddress: %s\nAccount: %s (%s)\nStatus: %s",
-                     buddy->name[0] != '\0' ? buddy->name : buddy->handle, buddy->handle,
-                     cal_backend_active_account(app->backend),
-                     i_protocol_name(cal_backend_protocol(app->backend)),
-                     i_status_name(buddy->status));
+    i_account_label(app, cal_backend_buddy_account(app->backend, app->rows[app->hover]), FALSE,
+                    label, sizeof(label));
+    n = bstd_sprintf(text, sizeof(text), "%s\nAddress: %s\nAccount: %s\nStatus: %s",
+                     buddy->name[0] != '\0' ? buddy->name : buddy->handle, buddy->handle, label,
+                     i_status_name(cal_backend_buddy_status(app->backend, app->rows[app->hover])));
     if (buddy->status_text[0] != '\0' && n < sizeof(text))
         n += bstd_sprintf(text + n, sizeof(text) - n, "\nMessage: %s", buddy->status_text);
     count = cal_backend_message_count(app->backend, app->rows[app->hover]);
@@ -916,6 +1011,7 @@ static void i_OnListDraw(App *app, Event *e)
     {
         const CalBuddy *buddy = i_row_buddy(app, row);
         const Image *photo;
+        cal_status_t status;
         real32_t y = (real32_t)row * height;
         real32_t photo_y = y + (height - photo_size) / 2;
         char_t status_text[128];
@@ -930,16 +1026,17 @@ static void i_OnListDraw(App *app, Event *e)
             draw_rect(p->ctx, ekFILL, p->x, y, p->width, height);
         }
 
+        status = cal_backend_buddy_status(app->backend, app->rows[row]);
         photo = i_buddy_photo(app, app->rows[row], buddy);
         if (photo != NULL)
         {
             draw_image(p->ctx, photo, photo_x, photo_y);
-            i_draw_status(p->ctx, buddy->status, photo_x + photo_size - 4,
+            i_draw_status(p->ctx, status, photo_x + photo_size - 4,
                           photo_y + photo_size - 4, 5 * i_scale);
         }
         else
         {
-            i_draw_status(p->ctx, buddy->status, photo_x + photo_size / 2,
+            i_draw_status(p->ctx, status, photo_x + photo_size / 2,
                           y + height / 2, 9 * i_scale);
         }
 
@@ -987,24 +1084,100 @@ static void i_OnListExit(App *app, Event *e)
     unref(e);
 }
 
+static void i_OnChatHeader(Chat *chat, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    App *app = chat->app;
+    const real32_t photo_size = (real32_t)i_photo_size();
+    const real32_t text_x = photo_size + 18;
+    uint32_t index = i_chat_index(app, chat);
+    const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
+    const Image *photo;
+    cal_status_t status;
+    char_t line[192];
+    char_t *line_end;
+    S2Df size;
+
+    view_get_size(chat->header, &size);
+    draw_fill_color(p->ctx, gui_view_color());
+    draw_rect(p->ctx, ekFILL, 0, 0, size.width, size.height);
+    if (buddy == NULL)
+        return;
+
+    status = cal_backend_buddy_status(app->backend, index);
+    photo = i_buddy_photo(app, index, buddy);
+    if (photo != NULL)
+    {
+        real32_t photo_y = (size.height - photo_size) / 2;
+
+        draw_image(p->ctx, photo, 8, photo_y);
+        i_draw_status(p->ctx, status, 8 + photo_size - 4, photo_y + photo_size - 4, 5 * i_scale);
+    }
+    else
+    {
+        i_draw_status(p->ctx, status, 8 + photo_size / 2, size.height / 2, 9 * i_scale);
+    }
+
+    if (buddy->status_text[0] != '\0')
+        bstd_sprintf(line, sizeof(line), "%s - %s", i_status_name(status), buddy->status_text);
+    else
+        bstd_sprintf(line, sizeof(line), "%s", i_status_name(status));
+    line_end = strpbrk(line, "\r\n");
+    if (line_end != NULL)
+        *line_end = '\0';
+
+    draw_text_align(p->ctx, ekLEFT, ekCENTER);
+    draw_text_trim(p->ctx, ekELLIPEND);
+    draw_text_width(p->ctx, size.width > text_x + 20 ? size.width - text_x - 8 : 12);
+    draw_font(p->ctx, app->list_font);
+    draw_text_color(p->ctx, gui_label_color());
+    draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
+              size.height * 0.32f);
+    draw_font(p->ctx, app->list_small);
+    draw_text_color(p->ctx, color_rgb(140, 140, 140));
+    draw_text(p->ctx, line, text_x, size.height * 0.72f);
+}
+
+static void i_write_message(TextView *view, const CalMessage *message)
+{
+    color_t name = message->own == TRUE
+                       ? gui_alt_color(color_rgb(20, 95, 175), color_rgb(110, 180, 250))
+                       : gui_alt_color(color_rgb(170, 60, 20), color_rgb(245, 160, 95));
+
+    textview_bfspace(view, 10 * i_scale);
+    textview_fsize(view, i_large_size());
+    textview_fstyle(view, ekFBOLD);
+    textview_color(view, name);
+    textview_writef(view, message->own == TRUE ? "Me" : message->sender);
+    textview_fsize(view, (font_regular_size() - 1) * i_scale);
+    textview_fstyle(view, ekFNORMAL);
+    textview_color(view, color_rgb(140, 140, 140));
+    textview_printf(view, "   %s\n", message->time);
+    textview_bfspace(view, 0);
+    textview_fsize(view, i_large_size());
+    textview_color(view, gui_label_color());
+    textview_writef(view, message->text);
+    textview_writef(view, "\n");
+}
+
 static void i_refresh_chat(Chat *chat)
 {
     uint32_t i;
     uint32_t index = i_chat_index(chat->app, chat);
     uint32_t count;
 
-    if (index >= CAL_MAX_CHATS)
+    if (index >= PHIRAP_MAX_BUDDIES)
         return;
 
     chat->index = index;
+    view_update(chat->header);
     count = cal_backend_message_count(chat->app->backend, index);
 
     for (i = chat->rendered; i < count; i += 1)
     {
         const CalMessage *message = cal_backend_message(chat->app->backend, chat->index, i);
         if (message != NULL)
-            textview_printf(chat->text, "[%s] %s: %s\n", message->time, message->sender,
-                            message->text);
+            i_write_message(chat->text, message);
     }
 
     chat->rendered = count;
@@ -1034,20 +1207,307 @@ static void i_focus_input(App *app, Chat *chat)
     gui_OnIdle(listener(app, i_OnFocusInput, App));
 }
 
-static void i_OnChatEmotion(Chat *chat, Event *e)
+static void i_lower_text(const char_t *text, char_t *out, const uint32_t size)
 {
-    static const char_t *emotions[] = {
-        "🙂", "😀", "😄", "😊", "😉", "😍", "😂", "😎", "😢", "😡", "👍", "❤️"
-    };
-    const uint32_t count = (uint32_t)(sizeof(emotions) / sizeof(emotions[0]));
+    uint32_t n = 0;
+
+    for (; text != NULL && *text != '\0' && n + 1 < size; text += 1)
+    {
+        unsigned char c = (unsigned char)*text;
+
+        if (c >= 'A' && c <= 'Z')
+            c = (unsigned char)(c + 32);
+        else if (n > 0 && (unsigned char)out[n - 1] == 0xC3 && c >= 0x80 && c <= 0x9E && c != 0x97)
+            c = (unsigned char)(c + 0x20);
+        out[n++] = (char_t)c;
+    }
+    out[n] = '\0';
+}
+
+static bool_t i_has_word(const char_t *words, const char_t *word, const size_t length)
+{
+    const char_t *p = words;
+
+    while (*p != '\0')
+    {
+        if (strncmp(p, word, length) == 0)
+            return TRUE;
+        while (*p != '\0' && *p != ' ')
+            p += 1;
+        while (*p == ' ')
+            p += 1;
+    }
+    return FALSE;
+}
+
+static bool_t i_emotion_matches(const char_t *words, const char_t *search)
+{
+    const char_t *p = search;
+
+    for (;;)
+    {
+        size_t length;
+
+        while (*p == ' ')
+            p += 1;
+        if (*p == '\0')
+            return TRUE;
+        length = strcspn(p, " ");
+        if (i_has_word(words, p, length) == FALSE)
+            return FALSE;
+        p += length;
+    }
+}
+
+static void i_emotion_describe(EmotionForm *form)
+{
+    char_t text[320];
+
+    if (form->hover < form->count)
+    {
+        const CalEmotion *emotion = &cal_EMOTIONS[form->shown[form->hover]];
+
+        bstd_sprintf(text, sizeof(text), "%s\n%s", emotion->name, emotion->meaning);
+        label_text(form->name, text);
+        view_tooltip(form->view, text);
+        return;
+    }
+    if (form->count == 0)
+        label_text(form->name, "Nothing found. Try another word.");
+    else
+        label_text(form->name, "Click a picture to add it.");
+    view_tooltip(form->view, NULL);
+}
+
+static void i_emotion_list(EmotionForm *form)
+{
+    const real32_t cell = CAL_EMOTION_CELL * i_scale;
+    uint32_t group = popup_get_selected(form->groups);
+    uint32_t rows;
+    uint32_t pass;
+    uint32_t i;
+
+    form->count = 0;
+    form->hover = CAL_NO_ROW;
+    if (form->search[strspn(form->search, " ")] != '\0')
+    {
+        for (pass = 0; pass < 2; pass += 1)
+        {
+            for (i = 0; i < CAL_EMOTIONS; i += 1)
+            {
+                char_t name[128];
+                bool_t in_name;
+
+                i_lower_text(cal_EMOTIONS[i].name, name, sizeof(name));
+                in_name = i_emotion_matches(name, form->search);
+                if ((pass == 0 && in_name == TRUE)
+                    || (pass == 1 && in_name == FALSE
+                        && i_emotion_matches(cal_EMOTIONS[i].words, form->search) == TRUE))
+                    form->shown[form->count++] = i;
+            }
+        }
+    }
+    else if (group == 0 || group == UINT32_MAX)
+    {
+        for (i = 0; i < CAL_FAVOURITES; i += 1)
+            form->shown[form->count++] = cal_FAVOURITES[i];
+    }
+    else
+    {
+        for (i = 0; i < CAL_EMOTIONS; i += 1)
+        {
+            if (cal_EMOTIONS[i].group == group - 1)
+                form->shown[form->count++] = i;
+        }
+    }
+
+    rows = (form->count + CAL_EMOTION_COLUMNS - 1) / CAL_EMOTION_COLUMNS;
+    view_content_size(form->view, s2df(1, (real32_t)rows * cell), s2df(10, cell));
+    view_scroll_y(form->view, 0);
+    i_emotion_describe(form);
+    view_update(form->view);
+}
+
+static uint32_t i_emotion_at(const EmotionForm *form, const real32_t x, const real32_t y)
+{
+    const real32_t cell = CAL_EMOTION_CELL * i_scale;
+    uint32_t column;
+    uint32_t index;
+
+    if (x < 0 || y < 0)
+        return CAL_NO_ROW;
+    column = (uint32_t)(x / cell);
+    if (column >= CAL_EMOTION_COLUMNS)
+        return CAL_NO_ROW;
+    index = (uint32_t)(y / cell) * CAL_EMOTION_COLUMNS + column;
+    return index < form->count ? index : CAL_NO_ROW;
+}
+
+static void i_OnEmotionDraw(EmotionForm *form, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    const real32_t cell = CAL_EMOTION_CELL * i_scale;
+    uint32_t i = p->y > 0 ? (uint32_t)(p->y / cell) * CAL_EMOTION_COLUMNS : 0;
+
+    draw_fill_color(p->ctx, gui_view_color());
+    draw_rect(p->ctx, ekFILL, p->x, p->y, p->width, p->height);
+    draw_font(p->ctx, form->font);
+    draw_text_align(p->ctx, ekCENTER, ekCENTER);
+    for (; i < form->count; i += 1)
+    {
+        const CalEmotion *emotion = &cal_EMOTIONS[form->shown[i]];
+        real32_t x = (real32_t)(i % CAL_EMOTION_COLUMNS) * cell;
+        real32_t y = (real32_t)(i / CAL_EMOTION_COLUMNS) * cell;
+
+        if (y > p->y + p->height)
+            break;
+        if (i == form->hover)
+        {
+            draw_fill_color(p->ctx, color_rgba(70, 130, 220, 90));
+            draw_rect(p->ctx, ekFILL, x, y, cell, cell);
+        }
+        if (emotion->face == TRUE)
+        {
+            draw_fill_color(p->ctx, color_rgb(255, 210, 60));
+            draw_circle(p->ctx, ekFILL, x + cell / 2, y + cell / 2,
+                        CAL_EMOTION_SIZE * 0.6f * i_scale);
+        }
+        draw_text_color(p->ctx, color_rgb(emotion->color[0], emotion->color[1],
+                                          emotion->color[2]));
+        draw_text(p->ctx, emotion->text, x + cell / 2, y + cell / 2);
+    }
+}
+
+static void i_emotion_hover(EmotionForm *form, const uint32_t index)
+{
+    if (index == form->hover)
+        return;
+    form->hover = index;
+    i_emotion_describe(form);
+    view_update(form->view);
+}
+
+static void i_OnEmotionMove(EmotionForm *form, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+
+    i_emotion_hover(form, i_emotion_at(form, p->x, p->y));
+}
+
+static void i_OnEmotionExit(EmotionForm *form, Event *e)
+{
+    i_emotion_hover(form, CAL_NO_ROW);
+    unref(e);
+}
+
+static void i_OnEmotionClick(EmotionForm *form, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    uint32_t index = i_emotion_at(form, p->x, p->y);
+
+    if (p->button == ekGUI_MOUSE_LEFT && index < form->count)
+    {
+        form->picked = form->shown[index];
+        window_stop_modal(form->window, 1);
+    }
+}
+
+static void i_OnEmotionSearch(EmotionForm *form, Event *e)
+{
+    const EvText *p = event_params(e, EvText);
+
+    i_lower_text(p->text, form->search, sizeof(form->search));
+    i_emotion_list(form);
+}
+
+static void i_OnEmotionGroup(EmotionForm *form, Event *e)
+{
+    i_emotion_list(form);
+    unref(e);
+}
+
+static void i_add_emotion(Chat *chat, const char_t *emotion)
+{
     const char_t *current = edit_get_text(chat->input);
     char_t text[2048];
+    size_t length = current != NULL ? strlen(current) : 0;
+    bool_t space = length > 0 && (unsigned char)current[length - 1] > ' '
+                           && (unsigned char)current[length - 1] < 0x80
+                       ? TRUE : FALSE;
 
+    if (length + strlen(emotion) + 2 > sizeof(text))
+        return;
     bstd_sprintf(text, sizeof(text), "%s%s%s", current != NULL ? current : "",
-                 current != NULL && current[0] != '\0' ? " " : "", emotions[chat->emotion % count]);
+                 space == TRUE ? " " : "", emotion);
     edit_text(chat->input, text);
-    chat->emotion = (chat->emotion + 1) % count;
+}
+
+static void i_OnChatEmotion(Chat *chat, Event *e)
+{
+    static const char_t *groups[] = {"Often used", "Smileys", "People and hands", "Animals and nature",
+                                     "Food and drink", "Activities", "Travel and places",
+                                     "Objects", "Symbols", "Flags"};
+    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    Layout *layout = layout_create(1, 3);
+    Layout *top = layout_create(2, 1);
+    Panel *panel = panel_create();
+    Edit *search = i_new_edit();
+    const real32_t cell = CAL_EMOTION_CELL * i_scale;
+    const real32_t width = cell * CAL_EMOTION_COLUMNS + 20;
+    EmotionForm *form = heap_new0(EmotionForm);
+    uint32_t i;
+
+    form->window = window;
+    form->view = view_custom(TRUE, TRUE);
+    form->groups = popup_create();
+    form->name = i_new_label();
+    form->font = font_system(CAL_EMOTION_SIZE * i_scale, 0);
+    form->hover = CAL_NO_ROW;
+    form->picked = CAL_NO_ROW;
+
+    window_title(window, "Emotions");
+    edit_phtext(search, "Search: heart, party, cat, Herz...");
+    edit_OnFilter(search, listener(form, i_OnEmotionSearch, EmotionForm));
+    for (i = 0; i < 10; i += 1)
+        popup_add_elem(form->groups, groups[i], NULL);
+    popup_list_height(form->groups, 10);
+    popup_selected(form->groups, 0);
+    popup_OnSelect(form->groups, listener(form, i_OnEmotionGroup, EmotionForm));
+    label_multiline(form->name, TRUE);
+    label_width(form->name, width);
+    view_size(form->view, s2df(width, cell * CAL_EMOTION_ROWS));
+    view_scroll_visible(form->view, FALSE, TRUE);
+    view_OnDraw(form->view, listener(form, i_OnEmotionDraw, EmotionForm));
+    view_OnMove(form->view, listener(form, i_OnEmotionMove, EmotionForm));
+    view_OnExit(form->view, listener(form, i_OnEmotionExit, EmotionForm));
+    view_OnClick(form->view, listener(form, i_OnEmotionClick, EmotionForm));
+
+    layout_edit(top, search, 0, 0);
+    layout_popup(top, form->groups, 1, 0);
+    layout_hexpand(top, 0);
+    layout_hmargin(top, 0, 6);
+    layout_layout(layout, top, 0, 0);
+    layout_view(layout, form->view, 0, 1);
+    layout_label(layout, form->name, 0, 2);
+    layout_halign(layout, 0, 2, ekJUSTIFY);
+    layout_vsize(layout, 2, 56 * i_scale);
+    layout_vmargin(layout, 0, 8);
+    layout_vmargin(layout, 1, 8);
+    layout_margin(layout, 10);
+    panel_layout(panel, layout);
+    window_panel(window, panel);
+    i_emotion_list(form);
+    window_focus(window, guicontrol(search));
+
+    window_modal(window, chat->window);
+    window_destroy(&window);
+    font_destroy(&form->font);
+
+    if (form->picked < CAL_EMOTIONS)
+        i_add_emotion(chat, cal_EMOTIONS[form->picked].text);
+    heap_delete(&form, EmotionForm);
     window_focus(chat->window, guicontrol(chat->input));
+    edit_select(chat->input, -1, -1);
     unref(e);
 }
 
@@ -1056,7 +1516,7 @@ static void i_OnChatSend(Chat *chat, Event *e)
     const char_t *text = edit_get_text(chat->input);
     uint32_t index = i_chat_index(chat->app, chat);
 
-    if (index >= CAL_MAX_CHATS)
+    if (index >= PHIRAP_MAX_BUDDIES)
     {
         i_set_status(chat->app, "That buddy is no longer available.");
         unref(e);
@@ -1074,7 +1534,14 @@ static void i_OnChatSend(Chat *chat, Event *e)
         }
         else
         {
-            i_set_status(chat->app, "Message could not be sent.");
+            uint32_t account = cal_backend_buddy_account(chat->app->backend, index);
+
+            if (cal_backend_account_link(chat->app->backend, account) != ekCAL_LINK_ONLINE)
+                i_set_status(chat->app, "Not sent: this account is not connected.");
+            else if (cal_backend_buddy_status(chat->app->backend, index) == ekCAL_OFFLINE)
+                i_set_status(chat->app, "Not sent: this buddy is offline.");
+            else
+                i_set_status(chat->app, "Message could not be sent.");
         }
     }
 
@@ -1115,36 +1582,61 @@ static void i_open_chat(App *app, const uint32_t index)
     Layout *bottom;
     Button *emotion;
     Button *send;
-    char_t title[256];
+    char_t title[320];
+    const CalAccount *account;
+    uint32_t slot = CAL_MAX_CHATS;
+    uint32_t i;
     const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
 
-    if (buddy == NULL || index >= CAL_MAX_CHATS)
+    if (buddy == NULL)
         return;
 
-    if (app->chats[index] != NULL)
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
     {
-        Window *window = app->chats[index]->window;
-        V2Df origin = window_get_origin(window);
+        Window *window;
+        V2Df origin;
 
+        if (app->chats[i] == NULL)
+        {
+            if (slot == CAL_MAX_CHATS)
+                slot = i;
+            continue;
+        }
+        if (i_chat_index(app, app->chats[i]) != index)
+            continue;
+        window = app->chats[i]->window;
+        origin = window_get_origin(window);
         window_hide(window);
         window_show(window);
         if (origin.x != 0 || origin.y != 0)
             window_origin(window, origin);
-        i_focus_input(app, app->chats[index]);
+        i_focus_input(app, app->chats[i]);
+        return;
+    }
+    if (slot == CAL_MAX_CHATS)
+    {
+        i_set_status(app, "Too many open chats. Close one first.");
         return;
     }
 
     chat = heap_new0(Chat);
     chat->app = app;
     chat->index = index;
+    chat->account = buddy->account;
     bstd_sprintf(chat->handle, sizeof(chat->handle), "%s", buddy->handle);
     chat->window = window_create(ekWINDOW_STDRES);
+    chat->header = view_create();
+    view_size(chat->header, s2df(760 * i_scale, (real32_t)i_row_height() + 8));
+    view_OnDraw(chat->header, listener(chat, i_OnChatHeader, Chat));
     chat->text = i_new_textview();
     chat->input = i_new_multiline();
     emotion = i_new_button();
     send = i_new_button();
 
-    bstd_sprintf(title, sizeof(title), "%s (%s)", buddy->name[0] != '\0' ? buddy->name : buddy->handle, buddy->handle);
+    account = cal_backend_account(app->backend, cal_backend_buddy_account(app->backend, index));
+    bstd_sprintf(title, sizeof(title), "%s - %s",
+                 buddy->name[0] != '\0' ? buddy->name : buddy->handle,
+                 i_protocol_name(account != NULL ? account->protocol : NULL));
     window_title(chat->window, title);
     window_origin(chat->window, i_chat_origin(app));
     window_OnClose(chat->window, listener(chat, i_OnChatClose, Chat));
@@ -1152,6 +1644,8 @@ static void i_open_chat(App *app, const uint32_t index)
     textview_size(chat->text, s2df(760 * i_scale, 280 * i_scale));
     font = i_large_font();
     textview_fsize(chat->text, i_large_size());
+    textview_editable(chat->text, FALSE);
+    textview_wrap(chat->text, TRUE);
     edit_font(chat->input, font);
     button_font(emotion, font);
     font_destroy(&font);
@@ -1164,12 +1658,14 @@ static void i_open_chat(App *app, const uint32_t index)
     button_width(send, 80 * i_scale);
     button_OnClick(send, listener(chat, i_OnChatSend, Chat));
 
-    layout = layout_create(1, 3);
+    layout = layout_create(1, 4);
     toolbar = layout_create(1, 1);
     bottom = layout_create(2, 1);
-    layout_textview(layout, chat->text, 0, 0);
-    layout_layout(layout, toolbar, 0, 1);
-    layout_layout(layout, bottom, 0, 2);
+    layout_view(layout, chat->header, 0, 0);
+    layout_textview(layout, chat->text, 0, 1);
+    layout_layout(layout, toolbar, 0, 2);
+    layout_layout(layout, bottom, 0, 3);
+    layout_vmargin(layout, 0, 6);
     layout_button(toolbar, emotion, 0, 0);
     layout_halign(toolbar, 0, 0, ekLEFT);
     layout_hexpand(toolbar, 0);
@@ -1180,7 +1676,7 @@ static void i_open_chat(App *app, const uint32_t index)
     layout_valign(bottom, 1, 0, ekTOP);
     layout_hmargin(bottom, 0, 6);
     layout_hexpand(layout, 0);
-    layout_vexpand(layout, 0);
+    layout_vexpand(layout, 1);
     layout_margin(layout, 12);
 
     panel = panel_create();
@@ -1189,7 +1685,7 @@ static void i_open_chat(App *app, const uint32_t index)
     window_defbutton(chat->window, send);
     i_window_size(chat->window, 880, 620);
 
-    app->chats[index] = chat;
+    app->chats[slot] = chat;
     i_refresh_chat(chat);
     window_show(chat->window);
     i_focus_input(app, chat);
@@ -1257,13 +1753,12 @@ static void i_OnListKey(App *app, Event *e)
 
 static void i_OnFilterChange(App *app, Event *e)
 {
-    const char_t *text = edit_get_text(app->filter);
+    const EvText *p = event_params(e, EvText);
 
-    bstd_sprintf(app->search, sizeof(app->search), "%s", text != NULL ? text : "");
+    bstd_sprintf(app->search, sizeof(app->search), "%s", p->text != NULL ? p->text : "");
     i_rebuild_rows(app);
     app->selected = CAL_NO_ROW;
     i_refresh_table(app);
-    unref(e);
 }
 
 static void i_OnMessage(App *app, Event *e)
@@ -1337,6 +1832,54 @@ static void i_OnTest(Account *form, Event *e)
     unref(e);
 }
 
+static void i_accounts_changed(App *app)
+{
+    uint32_t i;
+
+    app->links = i_links(app);
+    i_close_lost_chats(app);
+    i_rebuild_rows(app);
+    i_refresh_table(app);
+    i_refresh_accounts_menu(app);
+    i_show_status(app, app->status_note);
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        if (app->chats[i] != NULL)
+            view_update(app->chats[i]->header);
+    }
+}
+
+static bool_t i_connect_account(App *app, const uint32_t index)
+{
+    bool_t started = cal_backend_account_connect(app->backend, index);
+    char_t label[96];
+    char_t text[256];
+
+    i_account_label(app, index, TRUE, label, sizeof(label));
+    bstd_sprintf(text, sizeof(text), "%s: %s", label,
+                 started == TRUE ? "connecting" : cal_backend_account_note(app->backend, index));
+    i_set_status(app, text);
+    i_accounts_changed(app);
+    return started;
+}
+
+static void i_toggle_account(App *app, const uint32_t index)
+{
+    char_t label[96];
+    char_t text[128];
+
+    if (cal_backend_account_link(app->backend, index) != ekCAL_LINK_ONLINE)
+    {
+        i_connect_account(app, index);
+        return;
+    }
+    cal_backend_account_disconnect(app->backend, index);
+    i_account_label(app, index, TRUE, label, sizeof(label));
+    bstd_sprintf(text, sizeof(text), "%s: switched off", label);
+    i_set_status(app, text);
+    i_accounts_changed(app);
+}
+
 static void i_OnAccountOk(Account *form, Event *e)
 {
     const char_t *name_text = edit_get_text(form->name);
@@ -1349,8 +1892,7 @@ static void i_OnAccountOk(Account *form, Event *e)
     char_t jid[128];
     char_t password[128];
     char_t server[128];
-    char_t saved_name[64];
-    char_t connecting[128];
+    uint32_t index = form->account;
     bool_t auto_connect = button_get_state(form->auto_connect) == ekGUI_ON;
     App *app = form->app;
     char_t line[320];
@@ -1391,64 +1933,20 @@ static void i_OnAccountOk(Account *form, Event *e)
     bstd_sprintf(account.server, sizeof(account.server), "%s", server);
     account.auto_connect = auto_connect;
 
-    i_account_log(form, form->is_new == TRUE
-                  ? "Writing new account to account.json."
-                  : "Updating existing account in account.json.");
-    if (form->is_new == TRUE)
+    if (index == PHIRAP_MAX_ACCOUNTS)
+        index = cal_backend_account_add(app->backend, &account);
+    else if (cal_backend_account_update(app->backend, index, &account) == FALSE)
+        index = PHIRAP_MAX_ACCOUNTS;
+    if (index == PHIRAP_MAX_ACCOUNTS)
     {
-        if (cal_backend_account_save(&account, TRUE, saved_name, sizeof(saved_name)) == FALSE)
-        {
-            label_text(form->result, "Could not save account.json.");
-            i_account_log(form, "Failed to write account.json.");
-            unref(e);
-            return;
-        }
+        label_text(form->result, "Could not save the account.");
+        i_account_log(form, "Could not write account.json.");
+        unref(e);
+        return;
     }
-    else
-    {
-        if (cal_backend_account_replace(form->original, &account, TRUE,
-                                        saved_name, sizeof(saved_name)) == FALSE)
-        {
-            label_text(form->result, "Could not save account.json.");
-            i_account_log(form, "Failed to update account.json.");
-            unref(e);
-            return;
-        }
-    }
-    i_account_log(form, "account.json written successfully.");
-    bstd_sprintf(name, sizeof(name), "%s", saved_name);
-
-    bstd_sprintf(line, sizeof(line), "Selecting account: %s", name);
-    i_account_log(form, line);
-    if (cal_backend_select_account(app->backend, name) == TRUE)
-        i_rebuild_rows(app);
-    cal_backend_set_account_name(app->backend, name);
+    i_account_log(form, "Account saved.");
     cal_backend_set_status(app->backend, cal_backend_status(app->backend), text);
-    cal_backend_set_auto_connect(app->backend, auto_connect);
-    i_account_log(form, "Starting saved connection worker.");
-
-    if (cal_backend_connect(app->backend, form->protocol, jid, password, server,
-                            NULL, NULL) == TRUE)
-    {
-        bstd_sprintf(connecting, sizeof(connecting), "%s account saved; connecting", form->protocol);
-        i_set_status(app, connecting);
-        i_account_log(form, "Connection worker started.");
-    }
-    else
-    {
-        i_set_status(app, cal_backend_connection_text(app->backend));
-        bstd_sprintf(line, sizeof(line), "Connection worker did not start: %s",
-                     cal_backend_connection_text(app->backend));
-        i_account_log(form, line);
-    }
-
-    {
-        char_t saved[128];
-
-        bstd_sprintf(saved, sizeof(saved), "Saved to account.json as %s.", name);
-        label_text(form->result, saved);
-        i_account_log(form, saved);
-    }
+    i_connect_account(app, index);
     form->accepted = TRUE;
     window_stop_modal(form->window, 1);
     unref(e);
@@ -1461,8 +1959,7 @@ static void i_OnAccountCancel(Account *form, Event *e)
     unref(e);
 }
 
-static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *source,
-                               const char_t *original, const bool_t is_new)
+static bool_t i_open_xmpp_form(App *app, Window *parent, const uint32_t account)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(2, 9);
@@ -1484,12 +1981,9 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     Button *save = i_new_button();
     Button *cancel = i_new_button();
     Panel *panel = panel_create();
+    const CalAccount *source = cal_backend_account(app->backend, account);
+    bool_t is_new = source == NULL ? TRUE : FALSE;
     CalAccount copy;
-    char_t title[128];
-    char_t name_value[64];
-    char_t jid_value[128];
-    char_t password_value[128];
-    char_t server_value[128];
     uint32_t i;
     Account form;
 
@@ -1503,28 +1997,16 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     form.status = status;
     form.auto_connect = auto_connect;
     form.result = result;
-    form.is_new = is_new;
+    form.account = is_new == TRUE ? PHIRAP_MAX_ACCOUNTS : account;
     form.accepted = FALSE;
-    bstd_sprintf(form.original, sizeof(form.original), "%s",
-                 original != NULL ? original : "");
 
     memset(&copy, 0, sizeof(copy));
-    if (source != NULL && source->name[0] != '\0')
+    if (source != NULL)
         copy = *source;
-    else if (is_new == FALSE
-             && cal_backend_account_get(cal_backend_active_account(app->backend), &copy) == FALSE)
-        memset(&copy, 0, sizeof(copy));
-    bstd_sprintf(copy.protocol, sizeof(copy.protocol), "%s", "XMPP");
     if (copy.name[0] == '\0')
         bstd_sprintf(copy.name, sizeof(copy.name), "%s", "XMPP");
-    bstd_sprintf(name_value, sizeof(name_value), "%s", copy.name);
-    bstd_sprintf(jid_value, sizeof(jid_value), "%s", copy.jid);
-    bstd_sprintf(password_value, sizeof(password_value), "%s", copy.password);
-    bstd_sprintf(server_value, sizeof(server_value), "%s", copy.server);
 
-    bstd_sprintf(title, sizeof(title), "%s",
-                 is_new == TRUE ? "Add XMPP account" : "Edit XMPP account");
-    window_title(window, title);
+    window_title(window, is_new == TRUE ? "Add XMPP account" : "Edit XMPP account");
     label_text(name_label, "Account name:");
     label_text(jid_label, "Chat address:");
     label_text(password_label, "Password:");
@@ -1534,10 +2016,10 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
     label_text(result, "Not tested");
     label_multiline(result, TRUE);
     label_width(result, 320 * i_scale);
-    edit_text(name, name_value);
-    edit_text(jid, jid_value);
-    edit_text(password, password_value);
-    edit_text(server, server_value);
+    edit_text(name, copy.name);
+    edit_text(jid, copy.jid);
+    edit_text(password, copy.password);
+    edit_text(server, copy.server);
     edit_text(status, cal_backend_status_text(app->backend));
     edit_phtext(jid, "name@server.com");
     edit_passmode(password, TRUE);
@@ -1593,9 +2075,7 @@ static bool_t i_open_xmpp_form(App *app, Window *parent, const CalAccount *sourc
 
 static void i_refresh_accounts_menu(App *app)
 {
-    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
-    const char_t *active = cal_backend_active_account(app->backend);
-    uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
+    uint32_t count = cal_backend_account_count(app->backend);
     uint32_t i;
 
     for (i = 0; i < PHIRAP_MAX_ACCOUNTS; i += 1)
@@ -1608,72 +2088,26 @@ static void i_refresh_accounts_menu(App *app)
         {
             char_t text[128];
 
-            bstd_sprintf(text, sizeof(text), "%s (%s)", accounts[i].name,
-                         i_protocol_name(accounts[i].protocol));
+            i_account_label(app, i, FALSE, text, sizeof(text));
             menuitem_text(item, text);
-            menuitem_state(item, active != NULL && strcmp(active, accounts[i].name) == 0
+            menuitem_state(item, cal_backend_account_link(app->backend, i) == ekCAL_LINK_ONLINE
                                      ? ekGUI_ON : ekGUI_OFF);
         }
         menuitem_visible(item, i < count ? TRUE : FALSE);
     }
 }
 
-static void i_activate_account(App *app, const CalAccount *account)
-{
-    if (cal_backend_select_account(app->backend, account->name) == TRUE)
-    {
-        i_rebuild_rows(app);
-        app->selected = CAL_NO_ROW;
-        i_refresh_table(app);
-        if (account->jid[0] != '\0'
-            && (i_protocol_index(account->protocol) == 1 || account->password[0] != '\0'))
-        {
-            if (cal_backend_connect(app->backend, account->protocol, account->jid,
-                                    account->password, account->server,
-                                    NULL, NULL) == TRUE)
-            {
-                char_t text[96];
-
-                bstd_sprintf(text, sizeof(text), "Connecting to %s",
-                             i_protocol_name(account->protocol));
-                i_set_status(app, text);
-            }
-            else
-            {
-                i_set_status(app, cal_backend_connection_text(app->backend));
-            }
-        }
-        else
-        {
-            i_set_status(app, "This account needs an address and a password.");
-        }
-    }
-    else
-    {
-        i_set_status(app, "Could not select account.");
-    }
-
-    i_refresh_accounts_menu(app);
-}
-
 static void i_OnAccountItem(App *app, Event *e)
 {
     const MenuItem *sender = event_sender(e, MenuItem);
-    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
-    uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
+    uint32_t count = cal_backend_account_count(app->backend);
     uint32_t i;
 
     for (i = 0; i < count; i += 1)
     {
         if (app->account_items[i] == sender)
         {
-            const char_t *active = cal_backend_active_account(app->backend);
-
-            if (active != NULL && strcmp(active, accounts[i].name) == 0
-                && cal_backend_is_connected(app->backend) == TRUE)
-                i_set_status(app, "This account is already connected.");
-            else
-                i_activate_account(app, &accounts[i]);
+            i_toggle_account(app, i);
             break;
         }
     }
@@ -1839,22 +2273,20 @@ static void i_OnLoginCancel(TelegramLogin *form, Event *e)
 
 static void i_save_telegram_account(App *app, const char_t *identity)
 {
-    CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
     CalAccount account;
-    char_t name[64];
-    uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
-    uint32_t i;
+    uint32_t count = cal_backend_account_count(app->backend);
+    uint32_t index;
 
-    for (i = 0; i < count; i += 1)
+    for (index = 0; index < count; index += 1)
     {
-        if (i_protocol_index(accounts[i].protocol) == 1 && strcmp(accounts[i].jid, identity) == 0)
+        const CalAccount *saved = cal_backend_account(app->backend, index);
+
+        if (i_protocol_index(saved->protocol) == 1 && strcmp(saved->jid, identity) == 0)
         {
-            account = accounts[i];
+            account = *saved;
             account.password[0] = '\0';
-            if (cal_backend_account_replace(accounts[i].name, &account, TRUE,
-                                            name, sizeof(name)) == TRUE)
-                bstd_sprintf(account.name, sizeof(account.name), "%s", name);
-            i_activate_account(app, &account);
+            cal_backend_account_update(app->backend, index, &account);
+            i_connect_account(app, index);
             return;
         }
     }
@@ -1865,19 +2297,16 @@ static void i_save_telegram_account(App *app, const char_t *identity)
     bstd_sprintf(account.protocol, sizeof(account.protocol), "%s", "Telegram");
     bstd_sprintf(account.jid, sizeof(account.jid), "%s", identity);
     account.auto_connect = TRUE;
-    if (cal_backend_account_save(&account, TRUE, name, sizeof(name)) == TRUE)
-    {
-        bstd_sprintf(account.name, sizeof(account.name), "%s", name);
-        i_activate_account(app, &account);
-    }
+    index = cal_backend_account_add(app->backend, &account);
+    if (index != PHIRAP_MAX_ACCOUNTS)
+        i_connect_account(app, index);
     else
-    {
         i_set_status(app, "Logged in, but the account could not be saved.");
-    }
 }
 
-static bool_t i_telegram_login(App *app, Window *parent, const CalAccount *account)
+static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
 {
+    const CalAccount *account = cal_backend_account(app->backend, index);
     Window *window;
     Layout *layout;
     Layout *buttons;
@@ -1985,14 +2414,12 @@ static bool_t i_telegram_login(App *app, Window *parent, const CalAccount *accou
     }
     else
     {
-        CalAccount active;
-
         i_log(app, "Telegram login cancelled.");
-        if (form.started == TRUE
-            && cal_backend_account_get(cal_backend_active_account(app->backend), &active) == TRUE
-            && i_protocol_index(active.protocol) == 1
-            && strcmp(active.jid, form.identity) == 0)
-            i_activate_account(app, &active);
+        if (form.started == TRUE)
+        {
+            cal_backend_login_resume(app->backend);
+            i_accounts_changed(app);
+        }
     }
     return form.accepted;
 }
@@ -2001,29 +2428,19 @@ static void i_OnTelegramEditSave(TelegramEdit *form, Event *e)
 {
     App *app = form->app;
     const char_t *name = edit_get_text(form->name);
-    const char_t *active = cal_backend_active_account(app->backend);
-    bool_t was_active = active != NULL && strcmp(active, form->account.name) == 0 ? TRUE : FALSE;
-    CalAccount account = form->account;
-    char_t saved[64];
+    CalAccount account = *cal_backend_account(app->backend, form->account);
 
     if (name != NULL && name[0] != '\0')
         bstd_sprintf(account.name, sizeof(account.name), "%s", name);
     account.auto_connect = button_get_state(form->auto_connect) == ekGUI_ON ? TRUE : FALSE;
-    if (cal_backend_account_replace(form->account.name, &account, FALSE,
-                                    saved, sizeof(saved)) == FALSE)
+    if (cal_backend_account_update(app->backend, form->account, &account) == FALSE)
     {
         label_text(form->result, "Could not save the account.");
         unref(e);
         return;
     }
-    bstd_sprintf(account.name, sizeof(account.name), "%s", saved);
-    if (was_active == TRUE)
-    {
-        if (strcmp(saved, form->account.name) != 0)
-            i_activate_account(app, &account);
-        else
-            cal_backend_set_auto_connect(app->backend, account.auto_connect);
-    }
+    cal_backend_store(app->backend);
+    i_accounts_changed(app);
     i_log(app, "Account saved.");
     form->accepted = TRUE;
     window_stop_modal(form->window, 1);
@@ -2043,8 +2460,9 @@ static void i_OnTelegramEditCancel(TelegramEdit *form, Event *e)
     unref(e);
 }
 
-static bool_t i_edit_telegram(App *app, Window *parent, const CalAccount *account)
+static bool_t i_edit_telegram(App *app, Window *parent, const uint32_t index)
 {
+    const CalAccount *account = cal_backend_account(app->backend, index);
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
     Layout *layout = layout_create(2, 4);
     Layout *buttons = layout_create(3, 1);
@@ -2058,7 +2476,7 @@ static bool_t i_edit_telegram(App *app, Window *parent, const CalAccount *accoun
     memset(&form, 0, sizeof(form));
     form.app = app;
     form.window = window;
-    form.account = *account;
+    form.account = index;
     form.name = i_new_edit();
     form.auto_connect = i_new_check();
     form.result = i_new_label();
@@ -2102,7 +2520,7 @@ static bool_t i_edit_telegram(App *app, Window *parent, const CalAccount *accoun
     window_destroy(&window);
 
     if (form.login_again == TRUE)
-        return i_telegram_login(app, parent, &form.account);
+        return i_telegram_login(app, parent, index);
     return form.accepted;
 }
 
@@ -2172,16 +2590,12 @@ static bool_t i_add_account(App *app, Window *parent)
     if (form.protocol != NULL)
     {
         if (i_protocol_index(form.protocol) == 1)
-            added = i_telegram_login(app, parent, NULL);
+            added = i_telegram_login(app, parent, PHIRAP_MAX_ACCOUNTS);
         else
-            added = i_open_xmpp_form(app, parent, NULL, "", TRUE);
+            added = i_open_xmpp_form(app, parent, PHIRAP_MAX_ACCOUNTS);
     }
     if (added == TRUE)
-    {
-        i_rebuild_rows(app);
-        i_refresh_table(app);
-        i_refresh_accounts_menu(app);
-    }
+        i_accounts_changed(app);
     return added;
 }
 
@@ -2193,32 +2607,13 @@ static void i_OnAddAccount(App *app, Event *e)
 
 static void i_manager_refresh(AccountManager *form)
 {
-    const char_t *active;
     char_t text[200];
-    uint32_t i;
 
-    form->count = cal_backend_accounts(form->accounts, PHIRAP_MAX_ACCOUNTS);
-    active = cal_backend_active_account(form->app->backend);
-    for (i = 0; i < form->count; i += 1)
-    {
-        const char_t *name = form->accounts[i].name[0] != '\0'
-                                 ? form->accounts[i].name
-                                 : (form->accounts[i].jid[0] != '\0'
-                                        ? form->accounts[i].jid
-                                        : i_protocol_name(form->accounts[i].protocol));
-
-        if (active != NULL && active[0] != '\0' && strcmp(active, form->accounts[i].name) == 0)
-            bstd_sprintf(form->labels[i], sizeof(form->labels[i]), "* %s", name);
-        else
-            bstd_sprintf(form->labels[i], sizeof(form->labels[i]), "%s", name);
-    }
-
+    form->count = cal_backend_account_count(form->app->backend);
     form->selected = PHIRAP_MAX_ACCOUNTS;
     tableview_deselect_all(form->table);
     tableview_update(form->table);
-    bstd_sprintf(text, sizeof(text),
-                 "Active: %s | %u account(s) | Double-click a row to switch",
-                 form->count > 0 && active != NULL && active[0] != '\0' ? active : "none",
+    bstd_sprintf(text, sizeof(text), "%u account(s) | Double-click a row to connect or disconnect",
                  (unsigned int)form->count);
     label_text(form->status, text);
 }
@@ -2258,10 +2653,24 @@ static void i_manager_focus_row(AccountManager *form, const uint32_t row)
 
 static void i_manager_activate(AccountManager *form, const uint32_t row)
 {
-    CalAccount account = form->accounts[row];
-
-    i_activate_account(form->app, &account);
+    if (row >= form->count)
+        return;
+    i_toggle_account(form->app, row);
     i_manager_refresh(form);
+}
+
+static const char_t *i_link_text(const App *app, const uint32_t index)
+{
+    switch (cal_backend_account_link(app->backend, index))
+    {
+    case ekCAL_LINK_ONLINE:
+        return "Connected";
+    case ekCAL_LINK_CONNECTING:
+        return cal_backend_account_note(app->backend, index);
+    case ekCAL_LINK_OFF:
+    default:
+        return "Off";
+    }
 }
 
 static void i_OnManagerTableData(AccountManager *form, Event *e)
@@ -2281,11 +2690,14 @@ static void i_OnManagerTableData(AccountManager *form, Event *e)
         cell->text = "";
         if (pos != NULL && pos->row < form->count)
         {
-            const CalAccount *account = &form->accounts[pos->row];
+            const CalAccount *account = cal_backend_account(form->app->backend, pos->row);
+
+            if (account == NULL)
+                break;
             switch (pos->col)
             {
             case 0:
-                cell->text = form->labels[pos->row];
+                cell->text = account->name;
                 break;
             case 1:
                 cell->text = i_protocol_name(account->protocol);
@@ -2294,7 +2706,7 @@ static void i_OnManagerTableData(AccountManager *form, Event *e)
                 cell->text = account->jid;
                 break;
             case 3:
-                cell->text = account->server;
+                cell->text = i_link_text(form->app, pos->row);
                 break;
             case 4:
                 cell->text = account->auto_connect == TRUE ? "Yes" : "No";
@@ -2322,8 +2734,8 @@ static void i_OnManagerSelect(AccountManager *form, Event *e)
         if (row < form->count)
         {
             form->selected = row;
-            bstd_sprintf(text, sizeof(text), "Selected: %s | Double-click to switch",
-                         form->accounts[row].name);
+            bstd_sprintf(text, sizeof(text), "Selected: %s | Double-click to connect or disconnect",
+                         cal_backend_account(form->app->backend, row)->name);
             label_text(form->status, text);
         }
     }
@@ -2342,8 +2754,8 @@ static void i_OnManagerRowClick(AccountManager *form, Event *e)
     if (p != NULL && p->row < form->count)
     {
         form->selected = p->row;
-        bstd_sprintf(text, sizeof(text), "Selected: %s | Double-click to switch",
-                     form->accounts[p->row].name);
+        bstd_sprintf(text, sizeof(text), "Selected: %s | Double-click to connect or disconnect",
+                     cal_backend_account(form->app->backend, p->row)->name);
         label_text(form->status, text);
         if (last_row == p->row && now - last_click <= 1)
         {
@@ -2379,14 +2791,13 @@ static void i_OnManagerEdit(AccountManager *form, Event *e)
     else
     {
         bool_t accepted;
-        const CalAccount *account = &form->accounts[row];
+        const CalAccount *account = cal_backend_account(form->app->backend, row);
 
         i_manager_focus_row(form, row);
         if (i_protocol_index(account->protocol) == 1)
-            accepted = i_edit_telegram(form->app, form->window, account);
+            accepted = i_edit_telegram(form->app, form->window, row);
         else
-            accepted = i_open_xmpp_form(form->app, form->window, account,
-                                        account->name, FALSE);
+            accepted = i_open_xmpp_form(form->app, form->window, row);
         if (accepted == TRUE)
             i_manager_refresh(form);
     }
@@ -2400,7 +2811,7 @@ static void i_OnManagerDelete(AccountManager *form, Event *e)
 
     label_text(form->status, "Deleting...");
     row = i_manager_selected(form);
-    if (row == PHIRAP_MAX_ACCOUNTS && form->count > 0)
+    if (row == PHIRAP_MAX_ACCOUNTS && form->count == 1)
         row = 0;
     if (row == PHIRAP_MAX_ACCOUNTS)
     {
@@ -2410,30 +2821,20 @@ static void i_OnManagerDelete(AccountManager *form, Event *e)
     }
     else
     {
-        CalAccount accounts[PHIRAP_MAX_ACCOUNTS];
         char_t name[64];
         char_t text[96];
-        bool_t was_active;
 
         i_manager_focus_row(form, row);
-        bstd_sprintf(name, sizeof(name), "%s", form->accounts[row].name);
-        was_active = strcmp(cal_backend_active_account(form->app->backend), name) == 0;
-        if (cal_backend_account_delete(name) == FALSE)
+        bstd_sprintf(name, sizeof(name), "%s",
+                     cal_backend_account(form->app->backend, row)->name);
+        if (cal_backend_account_delete(form->app->backend, row) == FALSE)
         {
             label_text(form->status, "Could not delete account.");
             unref(e);
             return;
         }
-
-        cal_backend_store(form->app->backend);
-        cal_backend_apply_active(form->app->backend);
-        if (was_active == TRUE)
-        {
-            uint32_t count = cal_backend_accounts(accounts, PHIRAP_MAX_ACCOUNTS);
-            if (count > 0)
-                cal_backend_select_account(form->app->backend, accounts[0].name);
-        }
-        i_rebuild_rows(form->app);
+        form->app->selected = CAL_NO_ROW;
+        i_accounts_changed(form->app);
         i_manager_refresh(form);
         bstd_sprintf(text, sizeof(text), "Deleted %s.", name);
         label_text(form->status, text);
@@ -2468,9 +2869,8 @@ static void i_OnManageAccounts(App *app, Event *e)
     form.table = table;
     form.status = status;
     form.count = 0;
+    form.links = i_links(app);
     form.selected = PHIRAP_MAX_ACCOUNTS;
-    memset(form.accounts, 0, sizeof(form.accounts));
-    memset(form.labels, 0, sizeof(form.labels));
 
     window_title(window, "Manage accounts");
     tableview_OnData(table, listener(&form, i_OnManagerTableData, AccountManager));
@@ -2493,7 +2893,7 @@ static void i_OnManageAccounts(App *app, Event *e)
     tableview_column_width(table, 2, 220 * i_scale);
     tableview_column_limits(table, 2, 120 * i_scale, 400 * i_scale);
     tableview_add_column_text(table);
-    tableview_header_title(table, 3, "Server");
+    tableview_header_title(table, 3, "State");
     tableview_column_width(table, 3, 160 * i_scale);
     tableview_column_limits(table, 3, 100 * i_scale, 360 * i_scale);
     tableview_add_column_text(table);
@@ -2543,13 +2943,12 @@ static void i_OnManageAccounts(App *app, Event *e)
     window_hotkey(window, ekKEY_BACK, 0, listener(&form, i_OnManagerDelete, AccountManager));
     i_manager_refresh(&form);
 
+    app->manager = &form;
     window_modal(window, app->window);
+    app->manager = NULL;
     i_release_log(app, window);
     window_destroy(&window);
-    i_rebuild_rows(app);
-    i_refresh_table(app);
-    i_refresh_accounts_menu(app);
-    i_show_status(app, app->status_note);
+    i_accounts_changed(app);
 
     unref(e);
 }
@@ -2559,7 +2958,9 @@ static void i_OnBuddyOk(BuddyForm *form, Event *e)
     const char_t *name = edit_get_text(form->name);
     const char_t *handle = edit_get_text(form->handle);
 
-    form->accepted = cal_backend_add_buddy(form->app->backend, name, handle);
+    if (form->account_popup != NULL)
+        form->account = popup_get_selected(form->account_popup);
+    form->accepted = cal_backend_add_buddy(form->app->backend, form->account, name, handle);
     if (form->accepted == TRUE)
         cal_backend_store(form->app->backend);
     window_stop_modal(form->window, form->accepted == TRUE ? 1 : 0);
@@ -2575,23 +2976,50 @@ static void i_OnBuddyCancel(BuddyForm *form, Event *e)
 
 static void i_OnAddBuddy(App *app, Event *e)
 {
-    Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
-    Layout *layout = layout_create(2, 4);
-    Layout *buttons = layout_create(2, 1);
-    Label *name_label = i_new_label();
-    Label *handle_label = i_new_label();
-    Edit *name = i_new_edit();
-    Edit *handle = i_new_edit();
-    Button *ok = i_new_button();
-    Button *cancel = i_new_button();
-    Panel *panel = panel_create();
+    uint32_t count = cal_backend_account_count(app->backend);
+    Window *window;
+    Layout *layout;
+    Layout *buttons;
+    Label *name_label;
+    Label *handle_label;
+    Edit *name;
+    Edit *handle;
+    Button *ok;
+    Button *cancel;
+    Panel *panel;
     BuddyForm form;
+    uint32_t i;
+
+    if (count == 0)
+    {
+        i_set_status(app, "Add an account first.");
+        unref(e);
+        return;
+    }
+
+    window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
+    layout = layout_create(2, 4);
+    buttons = layout_create(2, 1);
+    name_label = i_new_label();
+    handle_label = i_new_label();
+    name = i_new_edit();
+    handle = i_new_edit();
+    ok = i_new_button();
+    cancel = i_new_button();
+    panel = panel_create();
 
     form.app = app;
     form.window = window;
     form.name = name;
     form.handle = handle;
+    form.account_popup = NULL;
+    form.account = 0;
     form.accepted = FALSE;
+    for (i = count; i > 0; i -= 1)
+    {
+        if (cal_backend_account_link(app->backend, i - 1) == ekCAL_LINK_ONLINE)
+            form.account = i - 1;
+    }
 
     window_title(window, "Add Buddy");
     label_text(name_label, "Name:");
@@ -2610,6 +3038,24 @@ static void i_OnAddBuddy(App *app, Event *e)
     layout_edit(layout, name, 1, 0);
     layout_label(layout, handle_label, 0, 1);
     layout_edit(layout, handle, 1, 1);
+    if (count > 1)
+    {
+        Label *account_label = i_new_label();
+
+        form.account_popup = popup_create();
+        for (i = 0; i < count; i += 1)
+        {
+            char_t text[96];
+
+            i_account_label(app, i, FALSE, text, sizeof(text));
+            popup_add_elem(form.account_popup, text, NULL);
+        }
+        popup_selected(form.account_popup, form.account);
+        label_text(account_label, "Account:");
+        layout_label(layout, account_label, 0, 2);
+        layout_popup(layout, form.account_popup, 1, 2);
+        layout_vmargin(layout, 2, 8);
+    }
     layout_layout(layout, buttons, 1, 3);
     layout_button(buttons, ok, 0, 0);
     layout_button(buttons, cancel, 1, 0);
@@ -2630,7 +3076,12 @@ static void i_OnAddBuddy(App *app, Event *e)
 
     i_rebuild_rows(app);
     i_refresh_table(app);
-    i_set_status(app, form.accepted == TRUE ? "Buddy added" : "Buddy not added");
+    if (form.accepted == TRUE)
+        i_set_status(app, "Buddy added");
+    else if (cal_backend_account_link(app->backend, form.account) != ekCAL_LINK_ONLINE)
+        i_set_status(app, "Buddy not added: this account is not connected.");
+    else
+        i_set_status(app, "Buddy not added");
     unref(e);
 }
 
@@ -2962,7 +3413,6 @@ App *phirap_create(void)
     add = i_new_button();
     app->backend = cal_backend_create();
     app->show_offline = TRUE;
-    cal_backend_restore(app->backend);
     app->show_log = cal_settings_show_log();
     i_log(app, "Phirap started.");
     i_log(app, cal_backend_xmpp_available() == TRUE
@@ -2996,7 +3446,7 @@ App *phirap_create(void)
 
     edit_phtext(app->filter, "Find a buddy...");
     edit_width(app->filter, 270 * i_scale);
-    edit_OnChange(app->filter, listener(app, i_OnFilterChange, App));
+    edit_OnFilter(app->filter, listener(app, i_OnFilterChange, App));
 
     view_OnDraw(app->list, listener(app, i_OnListDraw, App));
     view_OnMove(app->list, listener(app, i_OnListMove, App));
@@ -3009,40 +3459,6 @@ App *phirap_create(void)
     label_multiline(app->status, TRUE);
     label_width(app->status, 310 * i_scale);
     i_rebuild_rows(app);
-
-    {
-        const char_t *protocol = cal_backend_protocol(app->backend);
-        bool_t telegram = i_protocol_index(protocol) == 1;
-
-        if (cal_backend_auto_connect(app->backend) == TRUE
-            && cal_backend_account_jid(app->backend)[0] != '\0'
-            && (telegram == TRUE || cal_backend_account_password(app->backend)[0] != '\0')
-            && (telegram == FALSE || (cal_backend_api_id(app->backend)[0] != '\0'
-                                      && cal_backend_api_hash(app->backend)[0] != '\0')))
-        {
-            if (cal_backend_connect(app->backend, protocol,
-                                    cal_backend_account_jid(app->backend),
-                                    cal_backend_account_password(app->backend),
-                                    cal_backend_account_server(app->backend),
-                                    cal_backend_api_id(app->backend),
-                                    cal_backend_api_hash(app->backend)) == TRUE)
-            {
-                char_t text[96];
-
-                bstd_sprintf(text, sizeof(text), "Connecting to %s",
-                             i_protocol_name(protocol));
-                i_set_status(app, text);
-            }
-            else
-            {
-                i_set_status(app, cal_backend_connection_text(app->backend));
-            }
-        }
-        else
-        {
-            i_set_status(app, "Ready");
-        }
-    }
 
     layout_edit(toolbar, app->filter, 0, 0);
     layout_button(toolbar, add, 1, 0);
@@ -3069,6 +3485,25 @@ App *phirap_create(void)
     window_hotkey(app->window, ekKEY_N, ekMKEY_COMMAND, listener(app, i_OnMessage, App));
     i_build_menu(app);
     i_refresh_table(app);
+    {
+        uint32_t count = cal_backend_account_count(app->backend);
+        uint32_t started = 0;
+        uint32_t i;
+
+        for (i = 0; i < count; i += 1)
+        {
+            if (cal_backend_account(app->backend, i)->auto_connect == TRUE)
+            {
+                i_connect_account(app, i);
+                started += 1;
+            }
+        }
+        if (started == 0)
+            i_set_status(app, "Ready");
+        else if (started > 1)
+            i_show_status(app, "Connecting...");
+    }
+
     window_show(app->window);
 
     return app;
@@ -3109,9 +3544,40 @@ void phirap_destroy(App **app)
     heap_delete(app, App);
 }
 
+static void i_log_contacts(App *app)
+{
+    uint32_t accounts = cal_backend_account_count(app->backend);
+    uint32_t total = cal_backend_buddy_count(app->backend);
+    uint32_t counts[PHIRAP_MAX_ACCOUNTS];
+    uint32_t i;
+
+    memset(counts, 0, sizeof(counts));
+    for (i = 0; i < total; i += 1)
+    {
+        uint32_t account = cal_backend_buddy_account(app->backend, i);
+
+        if (account < PHIRAP_MAX_ACCOUNTS)
+            counts[account] += 1;
+    }
+    for (i = 0; i < accounts; i += 1)
+    {
+        if (counts[i] != app->contacts[i])
+        {
+            char_t label[96];
+            char_t line[160];
+
+            i_account_label(app, i, TRUE, label, sizeof(label));
+            bstd_sprintf(line, sizeof(line), "%s: %u contacts", label, (unsigned int)counts[i]);
+            i_log(app, line);
+            app->contacts[i] = counts[i];
+        }
+    }
+}
+
 void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
 {
     CalEvent event;
+    uint32_t links;
     uint32_t i;
     bool_t changed = FALSE;
 
@@ -3129,26 +3595,31 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
                 text = "Message received";
             if (event.type != ekCAL_EVENT_CONNECTION)
                 buddy = cal_backend_buddy(app->backend, event.buddy);
-            if (text[0] != '\0')
+            if (text[0] != '\0' && event.type != ekCAL_EVENT_CONTACTS)
             {
-                i_show_status(app, text);
+                char_t line[400];
+
                 if (buddy != NULL)
                 {
-                    char_t line[400];
-
+                    i_show_status(app, text);
                     bstd_sprintf(line, sizeof(line), "%s: %s", text, buddy->name);
-                    i_log(app, line);
                 }
                 else
                 {
-                    i_log(app, text);
+                    char_t label[96];
+
+                    i_account_label(app, event.account, TRUE, label, sizeof(label));
+                    bstd_sprintf(line, sizeof(line), "%s: %s", label, text);
+                    i_show_status(app, line);
                 }
+                i_log(app, line);
             }
         }
     }
 
     if (changed == TRUE)
     {
+        i_log_contacts(app);
         i_rebuild_rows(app);
         i_refresh_table(app);
         for (i = 0; i < CAL_MAX_CHATS; i += 1)
@@ -3159,8 +3630,14 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
         cal_backend_store(app->backend);
     }
 
-    if (app->was_connected != cal_backend_is_connected(app->backend))
-        i_show_status(app, app->status_note);
+    links = i_links(app);
+    if (app->links != links)
+        i_accounts_changed(app);
+    if (app->manager != NULL && (changed == TRUE || app->manager->links != links))
+    {
+        app->manager->links = links;
+        tableview_update(app->manager->table);
+    }
 
     unref(prtime);
     unref(ctime);

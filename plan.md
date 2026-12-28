@@ -21,6 +21,7 @@ Implemented:
 - `osmain_sync` app ticker.
 - Classic buddy list window with search/filter.
 - One conversation window per buddy.
+- Several accounts online at the same time, all contacts in one list.
 - Manage accounts dialog and Add Buddy dialog.
 - Status menu: Available, Away, Busy, Offline.
 - Contacts menu: online-only/all buddies.
