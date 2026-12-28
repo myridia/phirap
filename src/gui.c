@@ -1,3 +1,4 @@
+#include "phone.h"
 #include "gui.h"
 
 #include "backend.h"
@@ -298,6 +299,7 @@ struct _telegramlogin_t
     Window *window;
     Layout *layout;
     Label *info;
+    PopUp *country;
     Edit *phone;
     Edit *code;
     Edit *password;
@@ -305,6 +307,7 @@ struct _telegramlogin_t
     CalLogin *login;
     cal_login_state_t shown;
     char_t identity[128];
+    char_t warned[128];
     char_t note[256];
     bool_t started;
     bool_t fixed;
@@ -5059,47 +5062,65 @@ static void i_OnAccountItem(App *app, Event *e)
     unref(e);
 }
 
-static bool_t i_telegram_identity(const char_t *text, char_t *out, const uint32_t size)
+static cal_phone_t i_telegram_identity(TelegramLogin *form, const char_t *text, char_t *hint,
+                                       const uint32_t size)
 {
+    const uint32_t selected = popup_get_selected(form->country);
+    uint32_t country = selected == 0 || selected == UINT32_MAX ? CAL_NO_COUNTRY : selected - 1;
+    cal_phone_t result;
     uint32_t n = 0;
-    uint32_t digits = 0;
-    const char_t *p = text;
 
-    if (text == NULL || size < 2)
-        return FALSE;
-    while (*p == ' ')
-        p += 1;
-    if (strchr(p, ':') != NULL)
+    while (*text == ' ')
+        text += 1;
+    if (strchr(text, ':') != NULL)
     {
-        while (*p != '\0' && *p != ' ' && n + 1 < size)
-            out[n++] = *p++;
-        out[n] = '\0';
-        return out[0] >= '0' && out[0] <= '9' ? TRUE : FALSE;
+        while (*text != '\0' && *text != ' ' && n + 1 < sizeof(form->identity))
+            form->identity[n++] = *text++;
+        form->identity[n] = '\0';
+        if (form->identity[0] >= '0' && form->identity[0] <= '9')
+        {
+            bstd_sprintf(hint, size, "%s", "This is a bot token. Click Next to log in as the bot.");
+            return ekCAL_PHONE_GOOD;
+        }
+        bstd_sprintf(hint, size, "%s", "This is not a phone number. Use only digits, like 081 234 5678.");
+        return ekCAL_PHONE_WRONG;
     }
 
-    out[n++] = '+';
-    if (*p == '+')
-        p += 1;
-    else if (p[0] == '0' && p[1] == '0')
-        p += 2;
-    if (*p == '0')
-        return FALSE;
-    for (; *p != '\0'; p += 1)
-    {
-        if (*p >= '0' && *p <= '9')
-        {
-            if (n + 1 >= size)
-                return FALSE;
-            out[n++] = *p;
-            digits += 1;
-        }
-        else if (*p != ' ' && *p != '-' && *p != '(' && *p != ')' && *p != '.' && *p != '/')
-        {
-            return FALSE;
-        }
-    }
-    out[n] = '\0';
-    return digits >= 7 && digits <= 15 ? TRUE : FALSE;
+    result = cal_phone_read(text, &country, form->identity, sizeof(form->identity), hint, size);
+    if (country != CAL_NO_COUNTRY && country + 1 != selected)
+        popup_selected(form->country, country + 1);
+    return result;
+}
+
+static void i_phone_changed(TelegramLogin *form, const char_t *text)
+{
+    char_t hint[256];
+
+    if (form->fixed == TRUE || form->accepted == TRUE
+        || (form->shown != ekCAL_LOGIN_IDLE && form->shown != ekCAL_LOGIN_FAILED))
+        return;
+    form->warned[0] = '\0';
+    i_telegram_identity(form, text != NULL ? text : "", hint, sizeof(hint));
+    label_text(form->info, hint);
+}
+
+static void i_OnPhoneText(TelegramLogin *form, Event *e)
+{
+    const EvText *p = event_params(e, EvText);
+
+    i_phone_changed(form, p->text);
+}
+
+static void i_OnPhoneCountry(TelegramLogin *form, Event *e)
+{
+    const char_t *text = edit_get_text(form->phone);
+    const uint32_t selected = popup_get_selected(form->country);
+
+    i_phone_changed(form, text);
+    if (popup_get_selected(form->country) != selected)
+        label_text(form->info, "Your number starts with the code of another country. "
+                               "Delete the + and the country code first, or keep this country.");
+    unref(e);
 }
 
 static void i_login_show(TelegramLogin *form, const cal_login_state_t state, const char_t *note)
@@ -5117,9 +5138,11 @@ static void i_login_show(TelegramLogin *form, const cal_login_state_t state, con
 
     button_text(form->next, state == ekCAL_LOGIN_CODE || state == ekCAL_LOGIN_PASSWORD
                                 ? "Log In" : "Next");
-    layout_show_row(form->layout, 1, state != ekCAL_LOGIN_CODE && state != ekCAL_LOGIN_PASSWORD);
-    layout_show_row(form->layout, 2, state == ekCAL_LOGIN_CODE);
-    layout_show_row(form->layout, 3, state == ekCAL_LOGIN_PASSWORD);
+    layout_show_row(form->layout, 1, form->fixed == FALSE && state != ekCAL_LOGIN_CODE
+                                         && state != ekCAL_LOGIN_PASSWORD);
+    layout_show_row(form->layout, 2, state != ekCAL_LOGIN_CODE && state != ekCAL_LOGIN_PASSWORD);
+    layout_show_row(form->layout, 3, state == ekCAL_LOGIN_CODE);
+    layout_show_row(form->layout, 4, state == ekCAL_LOGIN_PASSWORD);
     if (before != state)
         layout_update(form->layout);
 
@@ -5194,12 +5217,28 @@ static void i_OnLoginNext(TelegramLogin *form, Event *e)
         return;
     }
 
-    if (form->fixed == FALSE
-        && i_telegram_identity(edit_get_text(form->phone), form->identity,
-                               sizeof(form->identity)) == FALSE)
+    if (form->fixed == FALSE)
     {
-        label_text(form->info, "Please enter your number with the country code and without the first 0, like +66 81 234 5678.");
-        return;
+        char_t hint[256];
+        const cal_phone_t result = i_telegram_identity(form, edit_get_text(form->phone), hint,
+                                                       sizeof(hint));
+
+        if (result == ekCAL_PHONE_EMPTY || result == ekCAL_PHONE_WRONG)
+        {
+            label_text(form->info, hint);
+            window_focus(form->window, guicontrol(form->phone));
+            return;
+        }
+        if (result == ekCAL_PHONE_UNUSUAL && strcmp(form->warned, form->identity) != 0)
+        {
+            bstd_sprintf(form->warned, sizeof(form->warned), "%s", form->identity);
+            bstd_sprintf(hint, sizeof(hint),
+                         "%s has an unusual length for this country. Is a digit missing, or one too many? "
+                         "If the number is right, click Next again.", form->identity);
+            label_text(form->info, hint);
+            window_focus(form->window, guicontrol(form->phone));
+            return;
+        }
     }
 
     form->started = TRUE;
@@ -5255,12 +5294,14 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
     Window *window;
     Layout *layout;
     Layout *buttons;
+    Label *country_label;
     Label *phone_label;
     Label *code_label;
     Label *password_label;
     Button *cancel;
     Panel *panel;
     TelegramLogin form;
+    uint32_t i;
 
     if (cal_backend_telegram_available() == FALSE)
     {
@@ -5274,8 +5315,9 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
     }
 
     window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
-    layout = layout_create(2, 5);
+    layout = layout_create(2, 6);
     buttons = layout_create(2, 1);
+    country_label = i_new_label();
     phone_label = i_new_label();
     code_label = i_new_label();
     password_label = i_new_label();
@@ -5287,6 +5329,7 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
     form.window = window;
     form.layout = layout;
     form.info = i_new_label();
+    form.country = popup_create();
     form.phone = i_new_edit();
     form.code = i_new_edit();
     form.password = i_new_edit();
@@ -5296,13 +5339,19 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
     window_title(window, "Log in to Telegram");
     label_multiline(form.info, TRUE);
     label_width(form.info, 340 * i_scale);
+    label_text(country_label, "Country:");
+    popup_add_elem(form.country, "Choose your country...", NULL);
+    for (i = 0; i < cal_phone_countries(); i += 1)
+        popup_add_elem(form.country, cal_phone_country(i), NULL);
+    popup_list_height(form.country, 12);
+    popup_selected(form.country, 0);
     label_text(phone_label, "Phone number:");
     label_text(code_label, "Login code:");
     label_text(password_label, "Password:");
     edit_width(form.phone, 340 * i_scale);
     edit_width(form.code, 340 * i_scale);
     edit_width(form.password, 340 * i_scale);
-    edit_phtext(form.phone, "+66 81 234 5678");
+    edit_phtext(form.phone, "081 234 5678");
     edit_phtext(form.code, "12345");
     edit_passmode(form.password, TRUE);
     if (account != NULL)
@@ -5312,6 +5361,8 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
         edit_text(form.phone, strchr(account->jid, ':') != NULL ? "(bot)" : account->jid);
         edit_editable(form.phone, FALSE);
     }
+    popup_OnSelect(form.country, listener(&form, i_OnPhoneCountry, TelegramLogin));
+    edit_OnFilter(form.phone, listener(&form, i_OnPhoneText, TelegramLogin));
     button_text(cancel, "Cancel");
     button_width(form.next, 130 * i_scale);
     button_width(cancel, 90 * i_scale);
@@ -5319,28 +5370,31 @@ static bool_t i_telegram_login(App *app, Window *parent, const uint32_t index)
     button_OnClick(cancel, listener(&form, i_OnLoginCancel, TelegramLogin));
 
     layout_label(layout, form.info, 1, 0);
-    layout_label(layout, phone_label, 0, 1);
-    layout_edit(layout, form.phone, 1, 1);
-    layout_label(layout, code_label, 0, 2);
-    layout_edit(layout, form.code, 1, 2);
-    layout_label(layout, password_label, 0, 3);
-    layout_edit(layout, form.password, 1, 3);
+    layout_label(layout, country_label, 0, 1);
+    layout_popup(layout, form.country, 1, 1);
+    layout_label(layout, phone_label, 0, 2);
+    layout_edit(layout, form.phone, 1, 2);
+    layout_label(layout, code_label, 0, 3);
+    layout_edit(layout, form.code, 1, 3);
+    layout_label(layout, password_label, 0, 4);
+    layout_edit(layout, form.password, 1, 4);
     layout_button(buttons, form.next, 0, 0);
     layout_button(buttons, cancel, 1, 0);
     layout_hmargin(buttons, 0, 6);
-    layout_layout(layout, buttons, 1, 4);
+    layout_layout(layout, buttons, 1, 5);
     layout_halign(layout, 1, 0, ekJUSTIFY);
-    layout_halign(layout, 1, 4, ekRIGHT);
+    layout_halign(layout, 1, 5, ekRIGHT);
     layout_vsize(layout, 0, 64 * i_scale);
     layout_hsize(layout, 0, 110 * i_scale);
     layout_hmargin(layout, 0, 8);
     layout_vmargin(layout, 0, 8);
-    layout_vmargin(layout, 3, 12);
+    layout_vmargin(layout, 1, 6);
+    layout_vmargin(layout, 4, 12);
     layout_margin(layout, 14);
 
     i_login_show(&form, ekCAL_LOGIN_IDLE, account != NULL
                      ? "Click Next to log in again."
-                     : "Enter your phone number with the country code. Telegram then sends you a code.");
+                     : "Choose your country and enter your phone number. Telegram then sends you a code.");
     panel_layout(panel, i_layout_with_log(app, window, layout, 460));
     window_panel(window, panel);
     window_defbutton(window, form.next);

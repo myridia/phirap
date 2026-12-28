@@ -23,6 +23,7 @@
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #define CAL_CREATE_DIR(path) mkdir(path, 0700)
 #define CAL_REMOVE_DIR(path) rmdir(path)
 #define CAL_PATH_SEP "/"
@@ -1874,7 +1875,7 @@ static void i_login_error(TelegramBackend *backend, const char_t *json)
     else if (strstr(message, "PHONE_CODE_EXPIRED") != NULL)
         i_login_set(backend, ekCAL_LOGIN_FAILED, "The code is no longer valid. Click Next to get a new one.");
     else if (strstr(message, "PHONE_NUMBER_INVALID") != NULL)
-        i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram does not know this phone number. Check it, with the country code.");
+        i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram does not accept this phone number. Please check the country and every digit.");
     else if (strstr(message, "PHONE_NUMBER_BANNED") != NULL)
         i_login_set(backend, ekCAL_LOGIN_FAILED, "Telegram has blocked this phone number.");
     else if (strstr(message, "ACCESS_TOKEN") != NULL)
