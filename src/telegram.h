@@ -7,7 +7,7 @@
 #define PHIRAP_HAVE_TELEGRAM 0
 #endif
 
-#define CAL_TG_MAX_EVENTS 512
+#define CAL_TG_MAX_EVENTS 2048
 #define CAL_TG_MAX_OUT 64
 
 typedef struct _telegram_backend_t TelegramBackend;
@@ -21,7 +21,9 @@ typedef enum _cal_tg_event_type_t
     ekCAL_TG_EVENT_IMAGE,
     ekCAL_TG_EVENT_FAILED,
     ekCAL_TG_EVENT_FILE,
-    ekCAL_TG_EVENT_PROGRESS
+    ekCAL_TG_EVENT_PROGRESS,
+    ekCAL_TG_EVENT_SEEN,
+    ekCAL_TG_EVENT_LAST
 } cal_tg_event_type_t;
 
 typedef enum _cal_tg_out_type_t
@@ -46,6 +48,8 @@ typedef struct _cal_tg_event_t
     uint32_t height;
     char_t *remote;
     uint64_t size;
+    cal_seen_t seen;
+    uint64_t when;
 } CalTelegramEvent;
 
 typedef struct _cal_tg_out_t

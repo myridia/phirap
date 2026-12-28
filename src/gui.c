@@ -9,6 +9,7 @@
 #include "text.h"
 #include "theme.h"
 #include "tray.h"
+#include "tray_icon.h"
 #include "webp.h"
 
 #include <nappgui.h>
@@ -40,6 +41,18 @@
 #define CAL_FILE_MAX_BYTES 2097152000u
 #define CAL_NO_ROW UINT32_MAX
 #define CAL_CHAT_WIDTH 480
+#define CAL_COLUMN_WIDTH 84
+#define CAL_BIRD_LIST 28
+#define CAL_BIRD_TAB 20
+#define CAL_TAB_HEIGHT 36
+#define CAL_TAB_MIN 130
+#define CAL_TAB_MAX 220
+#define CAL_TAB_ARROW 28
+#if defined(__MACOS__)
+#define CAL_TAB_KEY ekMKEY_COMMAND
+#else
+#define CAL_TAB_KEY ekMKEY_CONTROL
+#endif
 #define CAL_MAX_SPANS 96
 #define CAL_MAX_WORD 250
 #define CAL_LINK_SIZE 2048
@@ -68,6 +81,8 @@ static void i_build_menu(App *app);
 static void i_refresh_accounts_menu(App *app);
 static const char_t *i_protocol_name(const char_t *protocol);
 static uint32_t i_protocol_index(const char_t *protocol);
+static void i_select_tab(App *app, Chat *chat);
+static void i_focus_input(App *app, Chat *chat);
 
 typedef struct _span_t
 {
@@ -108,6 +123,9 @@ struct _chat_t
 {
     App *app;
     Window *window;
+    bool_t tabbed;
+    bool_t behind;
+    Button *send;
     View *header;
     TextView *text;
     View *rich;
@@ -136,6 +154,15 @@ struct _chat_t
     uint32_t image_version;
     char_t handle[128];
 };
+
+typedef struct _tabspace_t
+{
+    real32_t full;
+    real32_t left;
+    real32_t width;
+    uint32_t count;
+    bool_t arrows;
+} TabSpace;
 
 struct _account_t
 {
@@ -195,6 +222,8 @@ struct _settingsform_t
     Button *show_log;
     PopUp *text_size;
     PopUp *style;
+    PopUp *chats;
+    PopUp *column;
     PopUp *theme;
     Button *spelling[CAL_SPELL_LANGUAGES];
     Button *tray;
@@ -281,6 +310,7 @@ typedef struct _photo_t
 typedef struct _waiting_t
 {
     uint32_t account;
+    uint32_t count;
     char_t handle[128];
 } Waiting;
 
@@ -293,6 +323,9 @@ struct _app_t
     View *list;
     Font *list_font;
     Font *list_small;
+    uint32_t column;
+    Image *bird_list;
+    Image *bird_tab;
     Font *rich_fonts[4];
     bool_t rich;
     bool_t restart;
@@ -317,6 +350,18 @@ struct _app_t
     Backend *backend;
     Chat *chats[CAL_MAX_CHATS];
     Chat *focus_chat;
+    Window *tab_window;
+    View *tab_bar;
+    Layout *tab_pages;
+    Chat *tabs[CAL_MAX_CHATS];
+    uint32_t ntabs;
+    Chat *tab_chat;
+    Chat *tab_closing;
+    uint32_t tab_first;
+    uint32_t tab_hover;
+    bool_t tab_hover_close;
+    S2Df tab_opened;
+    real32_t tab_scale;
     TelegramLogin *login_form;
     AccountManager *manager;
     LogPane panes[CAL_MAX_LOG_PANES];
@@ -816,18 +861,76 @@ static void i_free_chat(App *app, Chat **chat)
         app->copy_chat = NULL;
     if (app->focus_chat == *chat)
         app->focus_chat = NULL;
+    if (app->tab_closing == *chat)
+        app->tab_closing = NULL;
     if ((*chat)->menu != NULL)
         menu_destroy(&(*chat)->menu);
-    if (i_changed_size((*chat)->window, (*chat)->opened, (*chat)->scale, &width, &height) == TRUE)
+    if ((*chat)->tabbed == FALSE)
     {
-        cal_backend_set_chat_size(app->backend, i_chat_index(app, *chat), width, height);
-        cal_settings_set_window_size(ekCAL_WINDOW_CHAT, width, height);
+        if (i_changed_size((*chat)->window, (*chat)->opened, (*chat)->scale, &width, &height) == TRUE)
+        {
+            cal_backend_set_chat_size(app->backend, i_chat_index(app, *chat), width, height);
+            cal_settings_set_window_size(ekCAL_WINDOW_CHAT, width, height);
+        }
+        window_destroy(&(*chat)->window);
     }
-    window_destroy(&(*chat)->window);
     free((*chat)->bubbles);
     free((*chat)->runs);
     cal_text_free(&(*chat)->dropped);
     heap_delete(chat, Chat);
+}
+
+static void i_close_tabs(App *app)
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t i;
+
+    if (app->tab_window == NULL)
+        return;
+    for (i = 0; i < app->ntabs; i += 1)
+    {
+        if (app->tabs[i]->menu != NULL)
+            menu_destroy(&app->tabs[i]->menu);
+    }
+    if (i_changed_size(app->tab_window, app->tab_opened, app->tab_scale, &width, &height) == TRUE)
+        cal_settings_set_window_size(ekCAL_WINDOW_TABS, width, height);
+    i_release_log(app, app->tab_window);
+    window_destroy(&app->tab_window);
+    app->tab_bar = NULL;
+    app->tab_pages = NULL;
+    app->tab_chat = NULL;
+    app->tab_first = 0;
+    app->ntabs = 0;
+    for (i = 0; i < CAL_MAX_CHATS; i += 1)
+    {
+        if (app->chats[i] != NULL && app->chats[i]->tabbed == TRUE)
+            i_free_chat(app, &app->chats[i]);
+    }
+}
+
+static void i_remove_tab(App *app, Chat **chat)
+{
+    uint32_t tab = 0;
+
+    while (tab < app->ntabs && app->tabs[tab] != *chat)
+        tab += 1;
+    if (tab == app->ntabs)
+        return;
+    if (app->ntabs == 1)
+    {
+        i_close_tabs(app);
+        return;
+    }
+    if (app->tab_chat == *chat)
+        i_select_tab(app, app->tabs[tab + 1 < app->ntabs ? tab + 1 : tab - 1]);
+    layout_remove_row(app->tab_pages, tab + 1);
+    app->ntabs -= 1;
+    memmove(&app->tabs[tab], &app->tabs[tab + 1], (app->ntabs - tab) * sizeof(Chat *));
+    app->tab_hover = CAL_NO_ROW;
+    layout_update(app->tab_pages);
+    i_free_chat(app, chat);
+    view_update(app->tab_bar);
 }
 
 static void i_remove_chat(App *app, Chat *chat)
@@ -841,6 +944,11 @@ static void i_remove_chat(App *app, Chat *chat)
     {
         if (app->chats[i] == chat)
         {
+            if (chat->tabbed == TRUE)
+            {
+                i_remove_tab(app, &app->chats[i]);
+                return;
+            }
             i_release_log(app, chat->window);
             i_free_chat(app, &app->chats[i]);
             return;
@@ -885,6 +993,18 @@ static bool_t i_contains_ci(const char_t *haystack, const char_t *needle)
     return FALSE;
 }
 
+static uint32_t i_waiting_count(const App *app, const uint32_t account, const char_t *handle)
+{
+    uint32_t i;
+
+    for (i = 0; i < app->nwaiting; i += 1)
+    {
+        if (app->waiting[i].account == account && strcmp(app->waiting[i].handle, handle) == 0)
+            return app->waiting[i].count;
+    }
+    return 0;
+}
+
 static void i_rebuild_rows(App *app)
 {
     uint32_t accounts = cal_backend_account_count(app->backend);
@@ -923,7 +1043,8 @@ static void i_rebuild_rows(App *app)
             if (cal_backend_buddy_account(app->backend, i) != account)
                 continue;
             if (app->show_offline == FALSE
-                && cal_backend_buddy_status(app->backend, i) == ekCAL_OFFLINE)
+                && cal_backend_buddy_status(app->backend, i) == ekCAL_OFFLINE
+                && i_waiting_count(app, buddy->account, buddy->handle) == 0)
                 continue;
             if (app->search[0] == '\0' || i_contains_ci(buddy->name, app->search) ||
                 i_contains_ci(buddy->handle, app->search))
@@ -1164,8 +1285,119 @@ static const char_t *i_status_name(const cal_status_t status)
     }
 }
 
+static void i_when_text(const uint64_t when, char_t *out, const uint32_t size)
+{
+    static const char_t *days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
+                                   "Friday", "Saturday"};
+    static const char_t *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const time_t now = time(NULL);
+    const time_t before = now - 86400;
+    const time_t then = (time_t)when;
+    const struct tm *local;
+    struct tm today;
+    struct tm yesterday;
+    struct tm day;
+
+    out[0] = '\0';
+    if (when == 0)
+        return;
+    local = localtime(&now);
+    if (local == NULL)
+        return;
+    today = *local;
+    local = localtime(&before);
+    if (local == NULL)
+        return;
+    yesterday = *local;
+    local = localtime(&then);
+    if (local == NULL)
+        return;
+    day = *local;
+    if (day.tm_year == today.tm_year && day.tm_yday == today.tm_yday)
+        bstd_sprintf(out, size, "%02d:%02d", day.tm_hour, day.tm_min);
+    else if (day.tm_year == yesterday.tm_year && day.tm_yday == yesterday.tm_yday)
+        bstd_sprintf(out, size, "Yesterday");
+    else if (then < now && now - then < 6 * 86400)
+        bstd_sprintf(out, size, "%s", days[day.tm_wday % 7]);
+    else if (day.tm_year == today.tm_year)
+        bstd_sprintf(out, size, "%d %s", day.tm_mday, months[day.tm_mon % 12]);
+    else
+        bstd_sprintf(out, size, "%s %d", months[day.tm_mon % 12], day.tm_year + 1900);
+}
+
+static void i_seen_text(const App *app, const uint32_t index, const CalBuddy *buddy, char_t *out,
+                        const uint32_t size)
+{
+    const CalAccount *account = cal_backend_account(app->backend,
+                                                    cal_backend_buddy_account(app->backend, index));
+
+    out[0] = '\0';
+    if (account != NULL && strcmp(i_protocol_name(account->protocol), "Telegram") != 0
+        && cal_backend_buddy_status(app->backend, index) != ekCAL_OFFLINE)
+        bstd_sprintf(out, size, "Online");
+    else if (buddy->seen == ekCAL_SEEN_ONLINE && buddy->last_seen > (uint64_t)time(NULL))
+        bstd_sprintf(out, size, "Online");
+    else if (buddy->seen == ekCAL_SEEN_ONLINE || buddy->seen == ekCAL_SEEN_TIME)
+        i_when_text(buddy->last_seen, out, size);
+    else if (buddy->seen == ekCAL_SEEN_RECENTLY)
+        bstd_sprintf(out, size, "Recently");
+    else if (buddy->seen == ekCAL_SEEN_WEEK)
+        bstd_sprintf(out, size, "Last week");
+    else if (buddy->seen == ekCAL_SEEN_MONTH)
+        bstd_sprintf(out, size, "Last month");
+}
+
+static void i_first_line(const char_t *text, char_t *out, const uint32_t size)
+{
+    uint32_t n = 0;
+
+    while (text[n] != '\0' && text[n] != '\r' && text[n] != '\n' && n + 1 < size)
+    {
+        out[n] = text[n];
+        n += 1;
+    }
+    while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80)
+        n -= 1;
+    out[n] = '\0';
+}
+
+static void i_column_text(App *app, const uint32_t index, const CalBuddy *buddy, char_t *out,
+                          const uint32_t size)
+{
+    out[0] = '\0';
+    if (app->column == ekCAL_COLUMN_CHAT)
+    {
+        i_when_text(buddy->last_chat, out, size);
+    }
+    else if (app->column == ekCAL_COLUMN_SEEN)
+    {
+        i_seen_text(app, index, buddy, out, size);
+    }
+    else if (app->column == ekCAL_COLUMN_MESSAGE)
+    {
+        const uint32_t count = cal_backend_message_count(app->backend, index);
+        const CalMessage *message = count > 0
+                                        ? cal_backend_message(app->backend, index, count - 1) : NULL;
+
+        if (message != NULL && message->text != NULL && size > 8)
+        {
+            const uint32_t start = message->own == TRUE ? 5 : 0;
+
+            if (start > 0)
+                bstd_sprintf(out, size, "You: ");
+            i_first_line(message->text, out + start, size - start);
+        }
+    }
+    else if (app->column == ekCAL_COLUMN_ACCOUNT)
+    {
+        i_account_label(app, cal_backend_buddy_account(app->backend, index), FALSE, out, size);
+    }
+}
+
 static void i_list_tooltip(App *app)
 {
+    char_t when[64];
     const CalBuddy *buddy = i_row_buddy(app, app->hover);
     char_t text[640];
     char_t label[96];
@@ -1185,7 +1417,15 @@ static void i_list_tooltip(App *app)
     if (buddy->status_text[0] != '\0' && n < sizeof(text))
         n += bstd_sprintf(text + n, sizeof(text) - n, "\nMessage: %s", buddy->status_text);
     count = cal_backend_message_count(app->backend, app->rows[app->hover]);
-    if (count > 0 && n < sizeof(text))
+    i_seen_text(app, app->rows[app->hover], buddy, when, sizeof(when));
+    if (when[0] != '\0' && n < sizeof(text))
+        n += bstd_sprintf(text + n, sizeof(text) - n, "\nLast seen: %s", when);
+    i_when_text(buddy->last_chat, when, sizeof(when));
+    if (when[0] != '\0' && n < sizeof(text))
+    {
+        bstd_sprintf(text + n, sizeof(text) - n, "\nLast chat: %s", when);
+    }
+    else if (count > 0 && n < sizeof(text))
     {
         const CalMessage *message = cal_backend_message(app->backend, app->rows[app->hover],
                                                         count - 1);
@@ -1260,6 +1500,34 @@ static void i_draw_status(DCtx *ctx, const cal_status_t status, const real32_t x
     }
 }
 
+static void i_draw_waiting(const App *app, DCtx *ctx, const uint32_t count, const real32_t x,
+                           const real32_t y)
+{
+    const real32_t bird = CAL_BIRD_LIST * i_scale;
+    const real32_t half = (count > 99 ? 15 : count > 9 ? 11 : 8) * i_scale;
+    const real32_t radius = 8 * i_scale;
+    const real32_t count_x = x + 11 * i_scale;
+    const real32_t count_y = y - 10 * i_scale;
+    char_t text[8];
+    real32_t width;
+    real32_t height;
+
+    draw_image(ctx, app->bird_list, x - bird / 2, y - bird / 2);
+    if (count < 2)
+        return;
+    if (count > 99)
+        bstd_sprintf(text, sizeof(text), "99+");
+    else
+        bstd_sprintf(text, sizeof(text), "%u", (unsigned int)count);
+    draw_fill_color(ctx, color_rgb(215, 40, 40));
+    draw_rndrect(ctx, ekFILL, count_x - half, count_y - radius, 2 * half, 2 * radius, radius);
+    font_extents(app->list_small, text, -1, &width, &height);
+    draw_font(ctx, app->list_small);
+    draw_text_color(ctx, color_rgb(255, 255, 255));
+    draw_text_width(ctx, -1);
+    draw_text(ctx, text, count_x - width / 2, count_y);
+}
+
 static void i_OnListDraw(App *app, Event *e)
 {
     const EvDraw *p = event_params(e, EvDraw);
@@ -1267,13 +1535,19 @@ static void i_OnListDraw(App *app, Event *e)
     const real32_t photo_size = (real32_t)i_photo_size();
     const real32_t photo_x = 6;
     const real32_t text_x = photo_x + photo_size + 10;
+    const bool_t wide = app->column == ekCAL_COLUMN_MESSAGE || app->column == ekCAL_COLUMN_ACCOUNT
+                            ? TRUE : FALSE;
+    const real32_t column_width = wide == TRUE ? p->width * 0.38f : CAL_COLUMN_WIDTH * i_scale;
+    const real32_t column_x = p->width - CAL_SCROLLBAR - 4 - column_width;
+    const bool_t column = app->column != ekCAL_COLUMN_NONE && column_x - text_x > 90 * i_scale
+                              ? TRUE : FALSE;
+    const real32_t limit = column == TRUE ? column_x : p->width;
     uint32_t row = p->y > 0 ? (uint32_t)(p->y / height) : 0;
 
     draw_fill_color(p->ctx, i_page_color());
     draw_rect(p->ctx, ekFILL, p->x, p->y, p->width, p->height);
     draw_text_align(p->ctx, ekLEFT, ekCENTER);
     draw_text_trim(p->ctx, ekELLIPEND);
-    draw_text_width(p->ctx, p->width > text_x + 20 ? p->width - text_x - 8 : 12);
 
     for (; row < app->nrows && (real32_t)row * height < p->y + p->height; row += 1)
     {
@@ -1284,9 +1558,13 @@ static void i_OnListDraw(App *app, Event *e)
         real32_t photo_y = y + (height - photo_size) / 2;
         char_t status_text[128];
         char_t *line_end;
+        real32_t text_width = limit - text_x - 8;
+        const real32_t bird_x = limit - (column == TRUE ? 0 : CAL_SCROLLBAR) - 26 * i_scale;
+        uint32_t waiting;
 
         if (buddy == NULL)
             continue;
+        waiting = i_waiting_count(app, buddy->account, buddy->handle);
         if (row == app->selected || row == app->hover)
         {
             draw_fill_color(p->ctx, row == app->selected ? color_rgba(70, 130, 220, 90)
@@ -1312,7 +1590,23 @@ static void i_OnListDraw(App *app, Event *e)
         line_end = strpbrk(status_text, "\r\n");
         if (line_end != NULL)
             *line_end = '\0';
-        draw_font(p->ctx, app->list_font);
+        if (waiting > 0)
+        {
+            text_width = bird_x - 16 * i_scale - text_x;
+            i_draw_waiting(app, p->ctx, waiting, bird_x, y + height / 2);
+        }
+        if (column == TRUE)
+        {
+            char_t column_text[160];
+
+            i_column_text(app, app->rows[row], buddy, column_text, sizeof(column_text));
+            draw_text_width(p->ctx, column_width);
+            draw_font(p->ctx, app->list_small);
+            draw_text_color(p->ctx, i_soft_color());
+            draw_text(p->ctx, column_text, column_x, y + height / 2);
+        }
+        draw_text_width(p->ctx, text_width > 12 ? text_width : 12);
+        draw_font(p->ctx, waiting > 0 ? app->rich_fonts[1] : app->list_font);
         draw_text_color(p->ctx, gui_label_color());
         draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
                   status_text[0] != '\0' ? y + height * 0.32f : y + height / 2);
@@ -2261,6 +2555,8 @@ static void i_refresh_chat(Chat *chat)
     chat->index = index;
     view_update(chat->header);
     count = cal_backend_message_count(chat->app->backend, index);
+    if (chat->tabbed == TRUE && chat->app->tab_chat != chat && count != chat->rendered)
+        chat->behind = TRUE;
 
     if (chat->app->rich == TRUE)
     {
@@ -2303,8 +2599,11 @@ static void i_write_chats(App *app)
         i_rich_hover(chat, "");
         textview_clear(chat->text);
         chat->rendered = 0;
-        panel_visible_layout(chat->body, app->rich == TRUE ? 1 : 0);
-        panel_update(chat->body);
+        if (chat->tabbed == FALSE || app->tab_chat == chat)
+        {
+            panel_visible_layout(chat->body, app->rich == TRUE ? 1 : 0);
+            panel_update(chat->body);
+        }
         i_refresh_chat(chat);
     }
 }
@@ -2918,7 +3217,9 @@ static void i_OnDropIdle(App *app, Event *e)
             char_t *path = chat->dropped;
 
             chat->dropped = NULL;
-            if (path[0] != '\0')
+            if (cal_backend_can_send_photo(app->backend, i_chat_index(app, chat)) == FALSE)
+                i_show_notice(chat, "Files can only be sent in Telegram chats for now.");
+            else if (path[0] != '\0')
                 i_offer_file(chat, path);
             else
                 i_show_notice(chat, "Only files from this computer can be dropped here. "
@@ -3000,6 +3301,397 @@ static V2Df i_chat_origin(const App *app)
     return origin;
 }
 
+static void i_raise_window(Window *window)
+{
+    V2Df origin = window_get_origin(window);
+
+    window_hide(window);
+    window_show(window);
+    if (origin.x != 0 || origin.y != 0)
+        window_origin(window, origin);
+}
+
+static void i_chat_title(App *app, Chat *chat, char_t *title, const uint32_t size)
+{
+    const uint32_t index = i_chat_index(app, chat);
+    const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
+    const CalAccount *account;
+
+    title[0] = '\0';
+    if (buddy == NULL)
+        return;
+    account = cal_backend_account(app->backend, cal_backend_buddy_account(app->backend, index));
+    bstd_sprintf(title, size, "%s - %s", buddy->name[0] != '\0' ? buddy->name : buddy->handle,
+                 i_protocol_name(account != NULL ? account->protocol : NULL));
+}
+
+static bool_t i_is_waiting(const App *app, const Chat *chat)
+{
+    return i_waiting_count(app, chat->account, chat->handle) > 0 ? TRUE : FALSE;
+}
+
+static uint32_t i_selected_tab(const App *app)
+{
+    uint32_t i;
+
+    for (i = 0; i < app->ntabs; i += 1)
+    {
+        if (app->tabs[i] == app->tab_chat)
+            return i;
+    }
+    return 0;
+}
+
+static void i_select_tab(App *app, Chat *chat)
+{
+    char_t title[320];
+    uint32_t tab;
+
+    if (app->tab_chat != chat)
+    {
+        if (app->tab_chat != NULL)
+        {
+            i_rich_hover(app->tab_chat, "");
+            layout_show_row(app->tab_pages, i_selected_tab(app) + 1, FALSE);
+        }
+        app->tab_chat = chat;
+        tab = i_selected_tab(app);
+        layout_show_row(app->tab_pages, tab + 1, TRUE);
+        layout_vexpand(app->tab_pages, tab + 1);
+        panel_visible_layout(chat->body, app->rich == TRUE ? 1 : 0);
+        layout_update(app->tab_pages);
+        window_defbutton(app->tab_window, chat->send);
+        i_chat_title(app, chat, title, sizeof(title));
+        window_title(app->tab_window, title);
+        if (chat->behind == TRUE)
+        {
+            chat->behind = FALSE;
+            chat->resize = TRUE;
+            textview_scroll_caret(chat->text);
+        }
+        view_update(app->tab_bar);
+    }
+    i_focus_input(app, chat);
+}
+
+static void i_add_tab(App *app, Chat *chat, Panel *page)
+{
+    const uint32_t row = app->ntabs + 1;
+
+    if (app->tab_chat != NULL)
+        layout_show_row(app->tab_pages, i_selected_tab(app) + 1, FALSE);
+    layout_insert_row(app->tab_pages, row);
+    layout_vexpand(app->tab_pages, row);
+    layout_panel(app->tab_pages, page, 0, row);
+    app->tabs[app->ntabs] = chat;
+    app->ntabs += 1;
+    i_select_tab(app, chat);
+}
+
+static void i_step_tab(App *app, const bool_t forward)
+{
+    const uint32_t tab = i_selected_tab(app);
+
+    if (app->ntabs < 2)
+        return;
+    if (forward == TRUE)
+        i_select_tab(app, app->tabs[(tab + 1) % app->ntabs]);
+    else
+        i_select_tab(app, app->tabs[(tab + app->ntabs - 1) % app->ntabs]);
+}
+
+static void i_tab_space(App *app, TabSpace *space)
+{
+    const real32_t least = CAL_TAB_MIN * i_scale;
+    const real32_t most = CAL_TAB_MAX * i_scale;
+    const uint32_t selected = i_selected_tab(app);
+    S2Df size;
+
+    view_get_size(app->tab_bar, &size);
+    space->full = size.width;
+    space->arrows = (real32_t)app->ntabs * least > size.width ? TRUE : FALSE;
+    space->left = space->arrows == TRUE ? CAL_TAB_ARROW * i_scale : 0;
+    space->count = app->ntabs;
+    if (space->arrows == TRUE)
+    {
+        const real32_t room = size.width - 2 * space->left;
+
+        space->count = room > least ? (uint32_t)(room / least) : 1;
+        if (space->count > app->ntabs)
+            space->count = app->ntabs;
+    }
+    space->width = (size.width - 2 * space->left) / (real32_t)(space->count > 0 ? space->count : 1);
+    if (space->width > most)
+        space->width = most;
+    if (app->tab_first + space->count > app->ntabs)
+        app->tab_first = app->ntabs - space->count;
+    if (selected < app->tab_first)
+        app->tab_first = selected;
+    else if (selected >= app->tab_first + space->count)
+        app->tab_first = selected + 1 - space->count;
+}
+
+static uint32_t i_tab_at(App *app, const real32_t x, bool_t *on_close)
+{
+    TabSpace space;
+    uint32_t tab;
+    real32_t inside;
+
+    *on_close = FALSE;
+    i_tab_space(app, &space);
+    if (x < space.left || space.width <= 0)
+        return CAL_NO_ROW;
+    tab = (uint32_t)((x - space.left) / space.width);
+    if (tab >= space.count)
+        return CAL_NO_ROW;
+    inside = x - space.left - (real32_t)tab * space.width;
+    if (inside >= space.width - CAL_TAB_ARROW * i_scale)
+        *on_close = TRUE;
+    return app->tab_first + tab;
+}
+
+static void i_draw_tab(App *app, DCtx *ctx, const uint32_t tab, const real32_t x, const real32_t width)
+{
+    Chat *chat = app->tabs[tab];
+    const uint32_t index = i_chat_index(app, chat);
+    const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
+    const real32_t height = CAL_TAB_HEIGHT * i_scale;
+    const real32_t middle = height / 2;
+    const real32_t cross = 4 * i_scale;
+    const real32_t cross_x = x + width - CAL_TAB_ARROW * i_scale / 2;
+    const real32_t text_x = x + 26 * i_scale;
+    const bool_t waiting = i_is_waiting(app, chat);
+    real32_t text_width = x + width - CAL_TAB_ARROW * i_scale - text_x;
+
+    if (chat == app->tab_chat || tab == app->tab_hover)
+    {
+        draw_fill_color(ctx, chat == app->tab_chat ? color_rgba(70, 130, 220, 90)
+                                                   : color_rgba(128, 128, 128, 50));
+        draw_rndrect(ctx, ekFILL, x + 1, 2, width - 2, height - 4, 6 * i_scale);
+    }
+    if (buddy == NULL)
+        return;
+    i_draw_status(ctx, cal_backend_buddy_status(app->backend, index), x + 14 * i_scale, middle,
+                  5 * i_scale);
+    if (waiting == TRUE)
+    {
+        text_width -= (CAL_BIRD_TAB + 4) * i_scale;
+        draw_image(ctx, app->bird_tab, x + width - (CAL_TAB_ARROW + CAL_BIRD_TAB) * i_scale,
+                   middle - CAL_BIRD_TAB * i_scale / 2);
+    }
+    draw_font(ctx, waiting == TRUE ? app->rich_fonts[1] : app->list_font);
+    draw_text_color(ctx, gui_label_color());
+    draw_text_width(ctx, text_width > 12 ? text_width : 12);
+    draw_text(ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x, middle);
+    if (tab == app->tab_hover && app->tab_hover_close == TRUE)
+    {
+        draw_fill_color(ctx, color_rgba(128, 128, 128, 110));
+        draw_circle(ctx, ekFILL, cross_x, middle, 10 * i_scale);
+    }
+    draw_line_color(ctx, i_soft_color());
+    draw_line_width(ctx, 1.6f * i_scale);
+    draw_line(ctx, cross_x - cross, middle - cross, cross_x + cross, middle + cross);
+    draw_line(ctx, cross_x - cross, middle + cross, cross_x + cross, middle - cross);
+}
+
+static void i_draw_tab_arrow(const App *app, DCtx *ctx, const real32_t x, const bool_t forward,
+                             const uint32_t from, const uint32_t to)
+{
+    const real32_t middle = CAL_TAB_HEIGHT * i_scale / 2;
+    const real32_t size = 5 * i_scale;
+    const real32_t tip = forward == TRUE ? x + size / 2 : x - size / 2;
+    const real32_t back = forward == TRUE ? x - size / 2 : x + size / 2;
+    uint32_t i;
+
+    draw_line_color(ctx, i_soft_color());
+    draw_line_width(ctx, 2 * i_scale);
+    draw_line(ctx, back, middle - size, tip, middle);
+    draw_line(ctx, tip, middle, back, middle + size);
+    for (i = from; i < to; i += 1)
+    {
+        if (i_is_waiting(app, app->tabs[i]) == TRUE)
+        {
+            draw_fill_color(ctx, color_rgb(225, 45, 45));
+            draw_circle(ctx, ekFILL, x, 7 * i_scale, 4 * i_scale);
+            break;
+        }
+    }
+}
+
+static void i_OnTabDraw(App *app, Event *e)
+{
+    const EvDraw *p = event_params(e, EvDraw);
+    TabSpace space;
+    uint32_t i;
+
+    draw_fill_color(p->ctx, i_page_color());
+    draw_rect(p->ctx, ekFILL, 0, 0, p->width, p->height);
+    if (app->ntabs == 0)
+        return;
+    i_tab_space(app, &space);
+    draw_text_align(p->ctx, ekLEFT, ekCENTER);
+    draw_text_trim(p->ctx, ekELLIPEND);
+    for (i = 0; i < space.count; i += 1)
+        i_draw_tab(app, p->ctx, app->tab_first + i, space.left + (real32_t)i * space.width, space.width);
+    if (space.arrows == TRUE)
+    {
+        i_draw_tab_arrow(app, p->ctx, space.left / 2, FALSE, 0, app->tab_first);
+        i_draw_tab_arrow(app, p->ctx, space.full - space.left / 2, TRUE,
+                         app->tab_first + space.count, app->ntabs);
+    }
+}
+
+static void i_tab_hover(App *app, const uint32_t tab, const bool_t on_close)
+{
+    const CalBuddy *buddy = NULL;
+
+    if (tab == app->tab_hover && on_close == app->tab_hover_close)
+        return;
+    app->tab_hover = tab;
+    app->tab_hover_close = on_close;
+    if (tab < app->ntabs)
+        buddy = cal_backend_buddy(app->backend, i_chat_index(app, app->tabs[tab]));
+    if (buddy == NULL)
+        view_tooltip(app->tab_bar, NULL);
+    else if (on_close == TRUE)
+        view_tooltip(app->tab_bar, "Close this chat");
+    else
+        view_tooltip(app->tab_bar, buddy->name[0] != '\0' ? buddy->name : buddy->handle);
+    view_update(app->tab_bar);
+}
+
+static void i_OnTabMove(App *app, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    bool_t on_close;
+    const uint32_t tab = i_tab_at(app, p->x, &on_close);
+
+    i_tab_hover(app, tab, on_close);
+}
+
+static void i_OnTabExit(App *app, Event *e)
+{
+    i_tab_hover(app, CAL_NO_ROW, FALSE);
+    unref(e);
+}
+
+static void i_OnTabCloseIdle(App *app, Event *e)
+{
+    Chat *chat = app->tab_closing;
+
+    app->tab_closing = NULL;
+    if (chat != NULL)
+        i_remove_chat(app, chat);
+    if (app->tab_chat != NULL)
+        i_focus_input(app, app->tab_chat);
+    unref(e);
+}
+
+static void i_close_tab_later(App *app, Chat *chat)
+{
+    if (chat == NULL || app->tab_closing != NULL)
+        return;
+    app->tab_closing = chat;
+    gui_OnIdle(listener(app, i_OnTabCloseIdle, App));
+}
+
+static void i_OnTabClick(App *app, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    bool_t on_close;
+    const uint32_t tab = i_tab_at(app, p->x, &on_close);
+
+    if (tab < app->ntabs)
+    {
+        if (p->button == ekGUI_MOUSE_MIDDLE || (p->button == ekGUI_MOUSE_LEFT && on_close == TRUE))
+            i_close_tab_later(app, app->tabs[tab]);
+        else if (p->button == ekGUI_MOUSE_LEFT)
+            i_select_tab(app, app->tabs[tab]);
+        return;
+    }
+    if (p->button == ekGUI_MOUSE_LEFT && app->tab_chat != NULL)
+    {
+        TabSpace space;
+        const uint32_t selected = i_selected_tab(app);
+
+        i_tab_space(app, &space);
+        if (space.arrows == TRUE && p->x < space.left && selected > 0)
+            i_select_tab(app, app->tabs[selected - 1]);
+        else if (space.arrows == TRUE && p->x >= space.full - space.left && selected + 1 < app->ntabs)
+            i_select_tab(app, app->tabs[selected + 1]);
+        else
+            i_focus_input(app, app->tab_chat);
+    }
+}
+
+static void i_OnTabCloseKey(App *app, Event *e)
+{
+    i_close_tab_later(app, app->tab_chat);
+    unref(e);
+}
+
+static void i_OnTabNextKey(App *app, Event *e)
+{
+    i_step_tab(app, TRUE);
+    unref(e);
+}
+
+static void i_OnTabPreviousKey(App *app, Event *e)
+{
+    i_step_tab(app, FALSE);
+    unref(e);
+}
+
+static void i_OnTabsClose(App *app, Event *e)
+{
+    i_close_tabs(app);
+    unref(e);
+}
+
+static void i_OnTabDrop(void *data, const char *path)
+{
+    App *app = (App *)data;
+
+    if (app->tab_chat != NULL)
+        i_OnDrop(app->tab_chat, path);
+}
+
+static void i_create_tab_window(App *app)
+{
+    Panel *panel = panel_create();
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    app->tab_window = window_create(ekWINDOW_STDRES);
+    app->tab_bar = view_create();
+    app->tab_pages = layout_create(1, 1);
+    app->tab_chat = NULL;
+    app->tab_first = 0;
+    app->tab_hover = CAL_NO_ROW;
+    app->tab_hover_close = FALSE;
+    app->ntabs = 0;
+    view_size(app->tab_bar, s2df(CAL_CHAT_WIDTH * i_scale, CAL_TAB_HEIGHT * i_scale));
+    view_OnDraw(app->tab_bar, listener(app, i_OnTabDraw, App));
+    view_OnMove(app->tab_bar, listener(app, i_OnTabMove, App));
+    view_OnExit(app->tab_bar, listener(app, i_OnTabExit, App));
+    view_OnClick(app->tab_bar, listener(app, i_OnTabClick, App));
+    layout_view(app->tab_pages, app->tab_bar, 0, 0);
+    layout_tabstop(app->tab_pages, 0, 0, FALSE);
+    panel_layout(panel, i_layout_with_log(app, app->tab_window, app->tab_pages, CAL_CHAT_WIDTH));
+    window_panel(app->tab_window, panel);
+    window_origin(app->tab_window, i_chat_origin(app));
+    window_OnClose(app->tab_window, listener(app, i_OnTabsClose, App));
+    window_hotkey(app->tab_window, ekKEY_W, CAL_TAB_KEY, listener(app, i_OnTabCloseKey, App));
+    window_hotkey(app->tab_window, ekKEY_PAGEDOWN, CAL_TAB_KEY, listener(app, i_OnTabNextKey, App));
+    window_hotkey(app->tab_window, ekKEY_PAGEUP, CAL_TAB_KEY, listener(app, i_OnTabPreviousKey, App));
+    app->tab_scale = i_scale;
+    if (cal_settings_window_size(ekCAL_WINDOW_TABS, &width, &height) == TRUE)
+        i_saved_size(app->tab_window, width, height);
+    else
+        i_window_size(app->tab_window, CAL_CHAT_WIDTH + 24, 640 + CAL_TAB_HEIGHT);
+    cal_drop_enable(view_native(app->tab_bar), i_OnTabDrop, app);
+}
+
 static void i_open_chat(App *app, const uint32_t index)
 {
     Font *font;
@@ -3016,7 +3708,7 @@ static void i_open_chat(App *app, const uint32_t index)
     const bool_t photos = cal_backend_can_send_photo(app->backend, index);
     uint32_t width = 0;
     uint32_t height = 0;
-    const CalAccount *account;
+    bool_t tabbed;
     uint32_t slot = CAL_MAX_CHATS;
     uint32_t i;
     const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
@@ -3026,9 +3718,6 @@ static void i_open_chat(App *app, const uint32_t index)
 
     for (i = 0; i < CAL_MAX_CHATS; i += 1)
     {
-        Window *window;
-        V2Df origin;
-
         if (app->chats[i] == NULL)
         {
             if (slot == CAL_MAX_CHATS)
@@ -3037,13 +3726,11 @@ static void i_open_chat(App *app, const uint32_t index)
         }
         if (i_chat_index(app, app->chats[i]) != index)
             continue;
-        window = app->chats[i]->window;
-        origin = window_get_origin(window);
-        window_hide(window);
-        window_show(window);
-        if (origin.x != 0 || origin.y != 0)
-            window_origin(window, origin);
-        i_focus_input(app, app->chats[i]);
+        i_raise_window(app->chats[i]->window);
+        if (app->chats[i]->tabbed == TRUE)
+            i_select_tab(app, app->chats[i]);
+        else
+            i_focus_input(app, app->chats[i]);
         return;
     }
     if (slot == CAL_MAX_CHATS)
@@ -3057,7 +3744,11 @@ static void i_open_chat(App *app, const uint32_t index)
     chat->index = index;
     chat->account = buddy->account;
     bstd_sprintf(chat->handle, sizeof(chat->handle), "%s", buddy->handle);
-    chat->window = window_create(ekWINDOW_STDRES);
+    tabbed = cal_settings_tabs();
+    if (tabbed == TRUE && app->tab_window == NULL)
+        i_create_tab_window(app);
+    chat->tabbed = tabbed;
+    chat->window = tabbed == TRUE ? app->tab_window : window_create(ekWINDOW_STDRES);
     chat->header = view_create();
     view_size(chat->header, s2df(CAL_CHAT_WIDTH * i_scale, (real32_t)i_row_height() + 8));
     view_OnDraw(chat->header, listener(chat, i_OnChatHeader, Chat));
@@ -3068,13 +3759,14 @@ static void i_open_chat(App *app, const uint32_t index)
     emotion = i_new_button();
     send = i_new_button();
 
-    account = cal_backend_account(app->backend, cal_backend_buddy_account(app->backend, index));
-    bstd_sprintf(title, sizeof(title), "%s - %s",
-                 buddy->name[0] != '\0' ? buddy->name : buddy->handle,
-                 i_protocol_name(account != NULL ? account->protocol : NULL));
-    window_title(chat->window, title);
-    window_origin(chat->window, i_chat_origin(app));
-    window_OnClose(chat->window, listener(chat, i_OnChatClose, Chat));
+    chat->send = send;
+    if (tabbed == FALSE)
+    {
+        i_chat_title(app, chat, title, sizeof(title));
+        window_title(chat->window, title);
+        window_origin(chat->window, i_chat_origin(app));
+        window_OnClose(chat->window, listener(chat, i_OnChatClose, Chat));
+    }
 
     textview_size(chat->text, s2df(CAL_CHAT_WIDTH * i_scale, 280 * i_scale));
     view_size(chat->rich, s2df(CAL_CHAT_WIDTH * i_scale, 280 * i_scale));
@@ -3147,6 +3839,29 @@ static void i_open_chat(App *app, const uint32_t index)
     layout_margin(layout, 12);
 
     panel = panel_create();
+    if (tabbed == TRUE)
+    {
+        const bool_t first = app->ntabs == 0 ? TRUE : FALSE;
+
+        panel_layout(panel, layout);
+        app->chats[slot] = chat;
+        i_add_tab(app, chat, panel);
+        cal_drop_refresh(view_native(chat->rich));
+        cal_spell_enable(view_native(chat->rich));
+        i_refresh_chat(chat);
+        if (first == TRUE)
+        {
+            app->tab_opened = window_get_client_size(app->tab_window);
+            window_show(app->tab_window);
+        }
+        else
+        {
+            i_raise_window(app->tab_window);
+        }
+        i_focus_input(app, chat);
+        return;
+    }
+
     panel_layout(panel, i_layout_with_log(app, chat->window, layout, CAL_CHAT_WIDTH));
     window_panel(chat->window, panel);
     window_defbutton(chat->window, send);
@@ -3324,6 +4039,8 @@ static void i_accounts_changed(App *app)
         if (app->chats[i] != NULL)
             view_update(app->chats[i]->header);
     }
+    if (app->tab_window != NULL)
+        view_update(app->tab_bar);
 }
 
 static bool_t i_connect_account(App *app, const uint32_t index)
@@ -4583,9 +5300,23 @@ static bool_t i_set_show_log(App *app, const bool_t show)
     return saved;
 }
 
+static void i_load_bird(Image **bird, const uint32_t side)
+{
+    const uint32_t size = (uint32_t)((real32_t)side * i_scale);
+    Image *image = image_from_data(i_TRAY_PNG, (uint32_t)sizeof(i_TRAY_PNG));
+
+    if (*bird != NULL)
+        image_destroy(bird);
+    *bird = image_scale(image, size, size);
+    image_destroy(&image);
+}
+
 static void i_list_fonts(App *app)
 {
     uint32_t i;
+
+    i_load_bird(&app->bird_list, CAL_BIRD_LIST);
+    i_load_bird(&app->bird_tab, CAL_BIRD_TAB);
 
     if (app->list_font != NULL)
         font_destroy(&app->list_font);
@@ -4672,6 +5403,31 @@ static void i_OnMessageStyle(SettingsForm *form, Event *e)
     unref(e);
 }
 
+static void i_OnConversations(SettingsForm *form, Event *e)
+{
+    const bool_t tabs = popup_get_selected(form->chats) == 1 ? FALSE : TRUE;
+
+    if (tabs != cal_settings_tabs())
+        label_text(form->result, cal_settings_set_tabs(tabs) == TRUE
+                                     ? "Saved. Chats that are already open stay as they are."
+                                     : "Could not save the settings.");
+    unref(e);
+}
+
+static void i_OnColumn(SettingsForm *form, Event *e)
+{
+    const uint32_t column = popup_get_selected(form->column);
+
+    if (column <= ekCAL_COLUMN_ACCOUNT && column != form->app->column)
+    {
+        form->app->column = column;
+        view_update(form->app->list);
+        label_text(form->result, cal_settings_set_column(column) == TRUE
+                                     ? "Saved." : "Could not save the settings.");
+    }
+    unref(e);
+}
+
 static uint32_t i_waiting_index(App *app, const Waiting *waiting)
 {
     const uint32_t count = cal_backend_buddy_count(app->backend);
@@ -4693,6 +5449,9 @@ static void i_remove_waiting(App *app, const uint32_t index)
     app->nwaiting -= 1;
     memmove(&app->waiting[index], &app->waiting[index + 1],
             (app->nwaiting - index) * sizeof(Waiting));
+    view_update(app->list);
+    if (app->tab_window != NULL)
+        view_update(app->tab_bar);
 }
 
 static void i_add_waiting(App *app, const CalBuddy *buddy)
@@ -4704,14 +5463,27 @@ static void i_add_waiting(App *app, const CalBuddy *buddy)
     {
         if (app->waiting[i].account == buddy->account
             && strcmp(app->waiting[i].handle, buddy->handle) == 0)
+        {
+            app->waiting[i].count += 1;
             return;
+        }
     }
     if (app->nwaiting == CAL_WAITING)
         i_remove_waiting(app, 0);
     waiting = &app->waiting[app->nwaiting];
     waiting->account = buddy->account;
+    waiting->count = 1;
     bstd_sprintf(waiting->handle, sizeof(waiting->handle), "%s", buddy->handle);
     app->nwaiting += 1;
+}
+
+static bool_t i_is_seen(const App *app, const Chat *chat)
+{
+    if (chat->tabbed == TRUE && app->tab_chat != chat)
+        return FALSE;
+    if (cal_tray_available() == 0)
+        return TRUE;
+    return cal_tray_is_active(view_native(chat->rich)) != 0 ? TRUE : FALSE;
 }
 
 static void i_update_tray(App *app)
@@ -4723,7 +5495,7 @@ static void i_update_tray(App *app)
     {
         const Chat *chat = app->chats[i];
 
-        if (chat == NULL || cal_tray_is_active(view_native(chat->rich)) == 0)
+        if (chat == NULL || i_is_seen(app, chat) == FALSE)
             continue;
         for (j = 0; j < app->nwaiting; j += 1)
         {
@@ -4879,13 +5651,17 @@ static void i_OnSettings(App *app, Event *e)
     Layout *layout = layout_create(1, 4);
     const bool_t themes = cal_theme_available();
     const bool_t spelling = cal_spell_available() != 0 ? TRUE : FALSE;
-    const uint32_t spelling_row = themes == TRUE ? 3 : 2;
+    const uint32_t spelling_row = themes == TRUE ? 5 : 4;
     Layout *size_row = layout_create(2, spelling_row + (spelling == TRUE ? 1 : 0));
     Layout *buttons = layout_create(2, 1);
     Button *restart = i_new_button();
     Label *size_label = i_new_label();
     Label *style_label = i_new_label();
+    Label *chats_label = i_new_label();
     PopUp *style = popup_create();
+    PopUp *chats = popup_create();
+    Label *column_label = i_new_label();
+    PopUp *column = popup_create();
     PopUp *text_size = popup_create();
     Button *show_log = i_new_check();
     Label *result = i_new_label();
@@ -4898,6 +5674,8 @@ static void i_OnSettings(App *app, Event *e)
     form.show_log = show_log;
     form.text_size = text_size;
     form.style = style;
+    form.chats = chats;
+    form.column = column;
     form.theme = NULL;
     form.restart = NULL;
     form.restart_now = FALSE;
@@ -4919,6 +5697,19 @@ static void i_OnSettings(App *app, Event *e)
     popup_add_elem(style, "Plain text", NULL);
     popup_selected(style, app->rich == TRUE ? 0 : 1);
     popup_OnSelect(style, listener(&form, i_OnMessageStyle, SettingsForm));
+    label_text(chats_label, "New conversations:");
+    popup_add_elem(chats, "In tabs", NULL);
+    popup_add_elem(chats, "In separate windows", NULL);
+    popup_selected(chats, cal_settings_tabs() == TRUE ? 0 : 1);
+    popup_OnSelect(chats, listener(&form, i_OnConversations, SettingsForm));
+    label_text(column_label, "Contact list column:");
+    popup_add_elem(column, "None", NULL);
+    popup_add_elem(column, "Last chat", NULL);
+    popup_add_elem(column, "Last seen", NULL);
+    popup_add_elem(column, "Last message", NULL);
+    popup_add_elem(column, "Account", NULL);
+    popup_selected(column, app->column);
+    popup_OnSelect(column, listener(&form, i_OnColumn, SettingsForm));
     label_text(result, "");
     button_text(close, "Close");
     button_OnClick(close, listener(&form, i_OnSettingsClose, SettingsForm));
@@ -4927,7 +5718,13 @@ static void i_OnSettings(App *app, Event *e)
     layout_popup(size_row, text_size, 1, 0);
     layout_label(size_row, style_label, 0, 1);
     layout_popup(size_row, style, 1, 1);
+    layout_label(size_row, chats_label, 0, 2);
+    layout_popup(size_row, chats, 1, 2);
+    layout_label(size_row, column_label, 0, 3);
+    layout_popup(size_row, column, 1, 3);
+    layout_vmargin(size_row, 2, 8);
     layout_vmargin(size_row, 0, 8);
+    layout_vmargin(size_row, 1, 8);
     if (themes == TRUE)
     {
         Label *theme_label = i_new_label();
@@ -4939,9 +5736,9 @@ static void i_OnSettings(App *app, Event *e)
         popup_add_elem(form.theme, "Dark", NULL);
         popup_selected(form.theme, cal_settings_theme());
         popup_OnSelect(form.theme, listener(&form, i_OnTheme, SettingsForm));
-        layout_label(size_row, theme_label, 0, 2);
-        layout_popup(size_row, form.theme, 1, 2);
-        layout_vmargin(size_row, 1, 8);
+        layout_label(size_row, theme_label, 0, 4);
+        layout_popup(size_row, form.theme, 1, 4);
+        layout_vmargin(size_row, 3, 8);
     }
     if (spelling == TRUE)
     {
@@ -5209,6 +6006,7 @@ App *phirap_create(void)
     app->show_offline = TRUE;
     app->show_log = cal_settings_show_log();
     app->rich = cal_settings_rich();
+    app->column = cal_settings_column();
     cal_spell_choose(cal_settings_spelling());
     i_log(app, "Phirap started.");
     i_log(app, cal_backend_xmpp_available() == TRUE
@@ -5322,6 +6120,7 @@ void phirap_destroy(App **app)
     cassert_no_null(app);
     cassert_no_null(*app);
 
+    i_close_tabs(*app);
     for (i = 0; i < CAL_MAX_CHATS; i += 1)
     {
         if ((*app)->chats[i] != NULL)
@@ -5347,6 +6146,8 @@ void phirap_destroy(App **app)
         font_destroy(&i_ui_font);
     font_destroy(&(*app)->list_font);
     font_destroy(&(*app)->list_small);
+    image_destroy(&(*app)->bird_list);
+    image_destroy(&(*app)->bird_tab);
     for (i = 0; i < 4; i += 1)
         font_destroy(&(*app)->rich_fonts[i]);
     cal_backend_store((*app)->backend);
@@ -5443,6 +6244,8 @@ void phirap_update(App *app, const real64_t prtime, const real64_t ctime)
             if (app->chats[i] != NULL)
                 i_refresh_chat(app->chats[i]);
         }
+        if (app->tab_window != NULL)
+            view_update(app->tab_bar);
         cal_backend_store(app->backend);
     }
 

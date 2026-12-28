@@ -220,6 +220,7 @@ static CalMessage *i_add_message(Backend *backend, const uint32_t index, const b
     message->text = copy;
     message->marks = cal_text_copy(marks);
     message->own = own;
+    buddy->last_chat = (uint64_t)now;
     session = i_session(backend, buddy->account);
     if (session != NULL)
         session->dirty = TRUE;
@@ -400,7 +401,16 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
         }
         else if (event.type == ekCAL_XMPP_EVENT_PRESENCE)
         {
-            uint32_t index = i_contact(backend, session, "", event.jid, event.status, event.text);
+            const uint32_t known = i_find_buddy(backend, session->id, event.jid);
+            uint32_t index;
+
+            if (known < PHIRAP_MAX_BUDDIES && event.status == ekCAL_OFFLINE
+                && backend->buddies[known].status != ekCAL_OFFLINE)
+            {
+                backend->buddies[known].seen = ekCAL_SEEN_TIME;
+                backend->buddies[known].last_seen = (uint64_t)time(NULL);
+            }
+            index = i_contact(backend, session, "", event.jid, event.status, event.text);
             if (index < PHIRAP_MAX_BUDDIES)
                 i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "Presence updated");
         }
@@ -479,6 +489,31 @@ static void i_set_file(Backend *backend, Session *session, const CalTelegramEven
         i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
 }
 
+static void i_set_activity(Backend *backend, Session *session, const CalTelegramEvent *event)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, event->jid);
+    const bool_t dirty = session->dirty;
+    CalBuddy *buddy;
+
+    if (index >= PHIRAP_MAX_BUDDIES)
+        return;
+    buddy = &backend->buddies[index];
+    if (event->type == ekCAL_TG_EVENT_SEEN)
+    {
+        buddy->seen = event->seen;
+        buddy->last_seen = event->when;
+    }
+    else if (event->when > buddy->last_chat)
+    {
+        buddy->last_chat = event->when;
+    }
+    if (backend->event_head == backend->event_tail)
+    {
+        i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+        session->dirty = dirty;
+    }
+}
+
 static void i_poll_telegram_events(Backend *backend, Session *session)
 {
     CalTelegramEvent event;
@@ -526,6 +561,10 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
                  || event.type == ekCAL_TG_EVENT_PROGRESS)
         {
             i_set_file(backend, session, &event);
+        }
+        else if (event.type == ekCAL_TG_EVENT_SEEN || event.type == ekCAL_TG_EVENT_LAST)
+        {
+            i_set_activity(backend, session, &event);
         }
         else if (event.type == ekCAL_TG_EVENT_CONNECTION)
         {
@@ -1607,8 +1646,10 @@ static bool_t i_store_session(const Backend *backend, const Session *session)
         fputc('|', file);
         fprintf(file, "%u|", (unsigned)buddy->status);
         i_write_escaped(file, buddy->status_text);
-        fprintf(file, "|%u|%u|%u|\n", (unsigned)buddy->message_count,
-                (unsigned)buddy->chat_width, (unsigned)buddy->chat_height);
+        fprintf(file, "|%u|%u|%u|%llu|%u|%llu|\n", (unsigned)buddy->message_count,
+                (unsigned)buddy->chat_width, (unsigned)buddy->chat_height,
+                (unsigned long long)buddy->last_chat, (unsigned)buddy->seen,
+                (unsigned long long)buddy->last_seen);
 
         for (j = 0; j < buddy->message_count; j += 1)
         {
@@ -1670,6 +1711,15 @@ static char_t *i_message_field(const char_t *line, const uint32_t index)
     return text;
 }
 
+static uint64_t i_number_field(const char_t *line, const uint32_t index)
+{
+    char_t *text = i_message_field(line, index);
+    const uint64_t number = text != NULL ? (uint64_t)strtoull(text, NULL, 10) : 0;
+
+    cal_text_free(&text);
+    return number;
+}
+
 static void i_restore_session(Backend *backend, const Session *session, const bool_t with_status)
 {
     char_t path[1200];
@@ -1722,6 +1772,14 @@ static void i_restore_session(Backend *backend, const Session *session, const bo
             {
                 buddy->chat_width = (uint32_t)strtoul(fields[6], NULL, 10);
                 buddy->chat_height = (uint32_t)strtoul(fields[7], NULL, 10);
+            }
+            if (nfields >= 12)
+            {
+                const uint64_t seen = i_number_field(line, 9);
+
+                buddy->last_chat = i_number_field(line, 8);
+                buddy->seen = seen <= ekCAL_SEEN_MONTH ? (cal_seen_t)seen : ekCAL_SEEN_UNKNOWN;
+                buddy->last_seen = i_number_field(line, 10);
             }
             backend->count += 1;
         }
@@ -2511,8 +2569,10 @@ typedef struct _settings_t
     uint32_t theme;
     uint32_t spelling;
     bool_t tray;
-    uint32_t width[2];
-    uint32_t height[2];
+    bool_t tabs;
+    uint32_t column;
+    uint32_t width[3];
+    uint32_t height[3];
 } Settings;
 
 static void i_read_settings(Settings *settings)
@@ -2526,6 +2586,8 @@ static void i_read_settings(Settings *settings)
     settings->rich = TRUE;
     settings->spelling = 3;
     settings->tray = TRUE;
+    settings->tabs = TRUE;
+    settings->column = ekCAL_COLUMN_CHAT;
     if (i_settings_path(path, sizeof(path)) == FALSE)
         return;
     file = fopen(path, "rb");
@@ -2546,6 +2608,15 @@ static void i_read_settings(Settings *settings)
             settings->width[ekCAL_WINDOW_CHAT] = width;
             settings->height[ekCAL_WINDOW_CHAT] = height;
         }
+        else if (sscanf(line, "tabs_window=%ux%u", &width, &height) == 2)
+        {
+            settings->width[ekCAL_WINDOW_TABS] = width;
+            settings->height[ekCAL_WINDOW_TABS] = height;
+        }
+        else if (strncmp(line, "column=", 7) == 0 && line[7] >= '0' && line[7] <= '4')
+            settings->column = (uint32_t)(line[7] - '0');
+        else if (strncmp(line, "tabs=", 5) == 0)
+            settings->tabs = line[5] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "show_log=", 9) == 0)
             settings->show_log = line[9] == '0' ? FALSE : TRUE;
         else if (strncmp(line, "tray=", 5) == 0)
@@ -2573,15 +2644,19 @@ static bool_t i_write_settings(const Settings *settings)
     file = fopen(path, "wb");
     if (file == NULL)
         return FALSE;
-    written = fprintf(file, "show_log=%d\ntext_size=%u\nrich=%d\ntheme=%u\nspelling=%u\ntray=%d\n"
-                      "main_window=%ux%u\nchat_window=%ux%u\n",
+    written = fprintf(file, "show_log=%d\ntext_size=%u\nrich=%d\ntheme=%u\nspelling=%u\ntray=%d\ntabs=%d\n"
+                      "column=%u\n"
+                      "main_window=%ux%u\nchat_window=%ux%u\ntabs_window=%ux%u\n",
                       settings->show_log == TRUE ? 1 : 0, (unsigned int)settings->text_size,
                       settings->rich == TRUE ? 1 : 0, (unsigned int)settings->theme,
                       (unsigned int)settings->spelling, settings->tray == TRUE ? 1 : 0,
+                      settings->tabs == TRUE ? 1 : 0, (unsigned int)settings->column,
                       (unsigned int)settings->width[ekCAL_WINDOW_MAIN],
                       (unsigned int)settings->height[ekCAL_WINDOW_MAIN],
                       (unsigned int)settings->width[ekCAL_WINDOW_CHAT],
-                      (unsigned int)settings->height[ekCAL_WINDOW_CHAT]);
+                      (unsigned int)settings->height[ekCAL_WINDOW_CHAT],
+                      (unsigned int)settings->width[ekCAL_WINDOW_TABS],
+                      (unsigned int)settings->height[ekCAL_WINDOW_TABS]);
     if (fclose(file) != 0 || written < 0)
         return FALSE;
     return TRUE;
@@ -2652,6 +2727,40 @@ bool_t cal_settings_set_tray(const bool_t tray)
 
     i_read_settings(&settings);
     settings.tray = tray;
+    return i_write_settings(&settings);
+}
+
+uint32_t cal_settings_column(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.column;
+}
+
+bool_t cal_settings_set_column(const uint32_t column)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.column = column <= ekCAL_COLUMN_ACCOUNT ? column : ekCAL_COLUMN_NONE;
+    return i_write_settings(&settings);
+}
+
+bool_t cal_settings_tabs(void)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    return settings.tabs;
+}
+
+bool_t cal_settings_set_tabs(const bool_t tabs)
+{
+    Settings settings;
+
+    i_read_settings(&settings);
+    settings.tabs = tabs;
     return i_write_settings(&settings);
 }
 

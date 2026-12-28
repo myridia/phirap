@@ -61,6 +61,14 @@ void cal_drop_enable(void *native_view, cal_drop_t function, void *data)
                           i_free_drop, (GConnectFlags)0);
 }
 
+void cal_drop_refresh(void *native_view)
+{
+    GtkWidget *window = gtk_widget_get_toplevel(GTK_WIDGET(native_view));
+
+    if (window != NULL && GTK_IS_WINDOW(window))
+        i_release_text(window, NULL);
+}
+
 #else
 
 void cal_drop_enable(void *native_view, cal_drop_t function, void *data)
@@ -68,6 +76,11 @@ void cal_drop_enable(void *native_view, cal_drop_t function, void *data)
     (void)native_view;
     (void)function;
     (void)data;
+}
+
+void cal_drop_refresh(void *native_view)
+{
+    (void)native_view;
 }
 
 #endif

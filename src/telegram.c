@@ -1792,6 +1792,80 @@ static void i_login_process_secret(TelegramBackend *backend, struct TdJson *clie
     memset(request, 0, sizeof(request));
 }
 
+static bool_t i_queue_is_busy(TelegramBackend *backend)
+{
+    uint32_t used;
+
+    bmutex_lock(backend->mutex);
+    used = (backend->event_tail + CAL_TG_MAX_EVENTS - backend->event_head) % CAL_TG_MAX_EVENTS;
+    bmutex_unlock(backend->mutex);
+    return used > CAL_TG_MAX_EVENTS / 4 * 3 ? TRUE : FALSE;
+}
+
+static void i_process_seen(TelegramBackend *backend, const char_t *json, const char_t *key)
+{
+    const char_t *object = i_json_space(json);
+    const char_t *status = i_member_object(object, "status");
+    char_t type[64];
+    CalTelegramEvent event;
+
+    if (status == NULL || i_queue_is_busy(backend) == TRUE)
+        return;
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_SEEN;
+    if (i_member_string(object, key, event.jid, sizeof(event.jid)) == FALSE)
+        return;
+    i_member_string(status, "@type", type, sizeof(type));
+    if (strcmp(type, "userStatusOnline") == 0)
+    {
+        event.seen = ekCAL_SEEN_ONLINE;
+        event.when = i_member_number(status, "expires");
+    }
+    else if (strcmp(type, "userStatusOffline") == 0)
+    {
+        event.when = i_member_number(status, "was_online");
+        event.seen = event.when > 0 ? ekCAL_SEEN_TIME : ekCAL_SEEN_UNKNOWN;
+    }
+    else if (strcmp(type, "userStatusRecently") == 0)
+        event.seen = ekCAL_SEEN_RECENTLY;
+    else if (strcmp(type, "userStatusLastWeek") == 0)
+        event.seen = ekCAL_SEEN_WEEK;
+    else if (strcmp(type, "userStatusLastMonth") == 0)
+        event.seen = ekCAL_SEEN_MONTH;
+    i_push_event(backend, &event);
+}
+
+static void i_process_last(TelegramBackend *backend, const char_t *json, const char_t *key)
+{
+    const char_t *object = i_json_space(json);
+    const char_t *message = i_member_object(object, "last_message");
+    CalTelegramEvent event;
+
+    if (message == NULL || i_queue_is_busy(backend) == TRUE)
+        return;
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_LAST;
+    event.when = i_member_number(message, "date");
+    if (event.when == 0 || i_member_string(object, key, event.jid, sizeof(event.jid)) == FALSE)
+        return;
+    i_push_event(backend, &event);
+}
+
+static void i_request_user(struct TdJson *client, const char_t *json)
+{
+    const char_t *type = i_member_object(i_json_space(json), "type");
+    char_t name[64];
+    char_t id[32];
+    char_t request[128];
+
+    if (type == NULL || i_member_string(type, "@type", name, sizeof(name)) == FALSE
+        || strcmp(name, "chatTypePrivate") != 0
+        || i_member_string(type, "user_id", id, sizeof(id)) == FALSE)
+        return;
+    bstd_sprintf(request, sizeof(request), "{\"@type\":\"getUser\",\"user_id\":%s}", id);
+    td_json_client_send(client, request);
+}
+
 static void i_process_response(TelegramBackend *backend, struct TdJson *client,
                                const char_t *json)
 {
@@ -1857,7 +1931,20 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
         return;
     }
     if (strcmp(type, "updateNewChat") == 0 || strcmp(type, "chat") == 0)
+    {
         i_process_chat(backend, client, json);
+        if (strcmp(type, "chat") == 0)
+        {
+            i_process_last(backend, json, "id");
+            i_request_user(client, json);
+        }
+    }
+    else if (strcmp(type, "user") == 0)
+        i_process_seen(backend, json, "id");
+    else if (strcmp(type, "updateUserStatus") == 0)
+        i_process_seen(backend, json, "user_id");
+    else if (strcmp(type, "updateChatLastMessage") == 0)
+        i_process_last(backend, json, "chat_id");
     else if (strcmp(type, "updateChatPhoto") == 0)
         i_process_photo_update(backend, client, json);
     else if (strcmp(type, "file") == 0)

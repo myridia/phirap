@@ -22,7 +22,8 @@ typedef enum _cal_status_t
 typedef enum _cal_window_t
 {
     ekCAL_WINDOW_MAIN = 0,
-    ekCAL_WINDOW_CHAT
+    ekCAL_WINDOW_CHAT,
+    ekCAL_WINDOW_TABS
 } cal_window_t;
 
 typedef enum _cal_event_type_t
@@ -60,6 +61,25 @@ typedef struct _cal_message_t
     bool_t own;
 } CalMessage;
 
+typedef enum _cal_seen_t
+{
+    ekCAL_SEEN_UNKNOWN = 0,
+    ekCAL_SEEN_ONLINE,
+    ekCAL_SEEN_TIME,
+    ekCAL_SEEN_RECENTLY,
+    ekCAL_SEEN_WEEK,
+    ekCAL_SEEN_MONTH
+} cal_seen_t;
+
+typedef enum _cal_column_t
+{
+    ekCAL_COLUMN_NONE = 0,
+    ekCAL_COLUMN_CHAT,
+    ekCAL_COLUMN_SEEN,
+    ekCAL_COLUMN_MESSAGE,
+    ekCAL_COLUMN_ACCOUNT
+} cal_column_t;
+
 typedef struct _cal_buddy_t
 {
     uint32_t account;
@@ -75,6 +95,9 @@ typedef struct _cal_buddy_t
     uint32_t image_version;
     uint32_t chat_width;
     uint32_t chat_height;
+    uint64_t last_chat;
+    cal_seen_t seen;
+    uint64_t last_seen;
 } CalBuddy;
 
 typedef struct _cal_event_t
@@ -171,6 +194,10 @@ uint32_t cal_settings_theme(void);
 bool_t cal_settings_set_theme(const uint32_t theme);
 bool_t cal_settings_tray(void);
 bool_t cal_settings_set_tray(const bool_t tray);
+uint32_t cal_settings_column(void);
+bool_t cal_settings_set_column(const uint32_t column);
+bool_t cal_settings_tabs(void);
+bool_t cal_settings_set_tabs(const bool_t tabs);
 uint32_t cal_settings_spelling(void);
 bool_t cal_settings_set_spelling(const uint32_t languages);
 bool_t cal_settings_window_size(const cal_window_t window, uint32_t *width, uint32_t *height);

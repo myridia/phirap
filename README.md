@@ -78,10 +78,11 @@ Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use
 
 ## Interface
 
-- Narrow buddy list with a status mark and name; the address is in the mouse-over details
+- Narrow buddy list with a status mark and name; the address is in the mouse-over details. A contact with unread messages has a bold name and our dove's head, with a red number from two messages on, and stays in the list even when offline
+- **Settings → Contact list column**: *Last chat*, *Last seen*, *Last message*, *Account* or *None*. Last seen comes from Telegram as far as the person allows it; for XMPP it is the last time Phirap saw the person go offline
 - Search/filter field
 - Click a buddy to chat; **+** adds a buddy
-- One conversation window per buddy, with photo, name and status at the top
+- Conversations open as tabs in one window, with photo, name and status at the top. The dove's head marks a tab with a new message; ✕, the middle mouse button or **Ctrl+W** closes a tab, **Ctrl+Page Up/Page Down** changes it. **Settings → New conversations** switches to separate windows
 - Emotions picker with over 1600 pictures in categories and a search box that knows English and German words; name and meaning show on mouse-over, a click adds the picture to the message. The words come from the [Unicode CLDR](https://cldr.unicode.org/) (`LICENSES/Unicode-3.0.txt`). Full colours need an emoji font, on Debian or Ubuntu `fonts-noto-color-emoji`
 - Manage accounts dialog with a table of saved accounts and Add, Edit, Delete and Close buttons
 - Account dialog with protocol selector, name, identity, credentials, optional server, startup auto-connect and Test/Save buttons
@@ -100,7 +101,7 @@ Then pass `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. Use
 - **Icon near the clock** (Linux): a click shows or hides the contact list, or opens the chat with a new message (red dot); grey means not connected. Closing the contact list keeps Phirap running; **Quit Phirap** is in the right-click menu. It can be switched off in **Settings**
 - **Settings → Theme**: *Automatic*, *Light* or *Dark* (Linux; macOS follows the system), with a **Restart Now** button
 - Telegram photos show inside the chat (a click opens them large); **📎 Attach** sends a photo, an MP4 video or any other file up to 2 GB with an optional text; on Linux files can also be dropped into the chat. Received videos, voice messages and files are downloaded with a click
-- The main window remembers its size, and every contact has their own chat window size
+- The contact list and the tab window remember their size; with separate windows, every contact has their own chat window size
 - Messages of any length; Telegram allows about 4000 characters per message, so longer ones are sent in parts
 
 ## Structure
