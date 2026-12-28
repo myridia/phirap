@@ -13,8 +13,7 @@ show_menu() {
   printf "%s\n" '  │  4  │ Build & run app (./build.sh)                 │'
   printf "%s\n" '  │  5  │ Run app (./run.sh)                           │'
   printf "%s\n" '  │  6  │ Clean build files (build/, dist/)            │'
-  printf "%s\n" '  │  7  │ Install libstrophe + XMPP dependencies       │'
-  printf "%s\n" '  │  8  │ Install all dependencies (SDK + backends)    │'
+  printf "%s\n" '  │  8  │ Install everything needed to build           │'
   printf "%s\n" '  │  0  │ Exit                                         │'
   printf "%s\n" '  └─────┴──────────────────────────────────────────────┘'
 }
@@ -206,7 +205,6 @@ run_task() {
     4) i_build_app ;;
     5) i_launch_app ;;
     6) i_clean_build ;;
-    7) i_install_libstrophe ;;
     8) i_install_all ;;
     *)
       printf "  Missing task script: ask.d/%s\n" "$script"
@@ -244,9 +242,6 @@ while true; do
   elif [ "$task" = "6" ]; then
     printf "  ...cleaning build files\n"
     run_task 6 clean.sh
-  elif [ "$task" = "7" ]; then
-    printf "  ...installing libstrophe and XMPP dependencies\n"
-    run_task 7 install_libstrophe.sh
   elif [ "$task" = "8" ]; then
     printf "  ...installing all dependencies\n"
     run_task 8 install_all.sh
