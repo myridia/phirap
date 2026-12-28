@@ -3200,7 +3200,7 @@ static void i_read_settings(Settings *settings)
     FILE *file;
 
     memset(settings, 0, sizeof(*settings));
-    settings->show_log = TRUE;
+    settings->show_log = FALSE;
     settings->rich = TRUE;
     settings->spelling = 3;
     settings->tray = TRUE;

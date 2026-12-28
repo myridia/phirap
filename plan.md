@@ -163,7 +163,7 @@ Rules:
 ./run.sh
 ```
 
-`ask.sh` task 6 cleans `build/` and `dist/` without removing the saved state file. Task 7 installs libstrophe and its OpenSSL, Expat, zlib and pkg-config dependencies for the XMPP backend. Task 8 installs NAppGUI plus the full dependency set: XMPP/libstrophe, Telegram/TDLib, ActivityPub/libcurl and cJSON, OpenSSL, Expat, zlib, pkg-config and build tools. IRC needs no extra library.
+`ask.sh` task 6 cleans `build/` and `dist/` without removing the saved state file. `ask.d/install_libstrophe.sh` (no menu entry, task 8 includes it) installs libstrophe and its OpenSSL, Expat, zlib and pkg-config dependencies for the XMPP backend. Task 8 installs NAppGUI plus the full dependency set: XMPP/libstrophe, Telegram/TDLib, ActivityPub/libcurl and cJSON, OpenSSL, Expat, zlib, pkg-config and build tools. IRC needs no extra library.
 
 Binary:
 

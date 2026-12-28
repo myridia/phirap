@@ -1,5 +1,4 @@
 #!/bin/sh
-# id: 7
 # group: SETUP
 # desc: Install libstrophe and XMPP dependencies
 set -e
