@@ -7007,6 +7007,50 @@ static void i_OnSettingsClose(SettingsForm *form, Event *e)
     unref(e);
 }
 
+static Layout *i_otr_keys(App *app)
+{
+    const uint32_t count = cal_backend_account_count(app->backend);
+    char_t key[CAL_OTR_KEY_SIZE];
+    Layout *layout;
+    uint32_t rows = 0;
+    uint32_t i;
+
+    for (i = 0; i < count; i += 1)
+    {
+        if (cal_backend_otr_key(app->backend, i, key) == TRUE)
+            rows += 2;
+    }
+    if (rows == 0)
+        return NULL;
+    layout = layout_create(1, rows);
+    rows = 0;
+    for (i = 0; i < count; i += 1)
+    {
+        Label *label;
+        Edit *edit;
+        char_t name[96];
+        char_t text[160];
+
+        if (cal_backend_otr_key(app->backend, i, key) == FALSE)
+            continue;
+        label = i_new_label();
+        edit = i_new_edit();
+        i_account_label(app, i, FALSE, name, sizeof(name));
+        bstd_sprintf(text, sizeof(text), "Encryption key (OTR fingerprint) of %s:", name);
+        label_text(label, text);
+        edit_text(edit, key[0] != '\0' ? key : "Will be made when this account connects");
+        edit_editable(edit, FALSE);
+        layout_label(layout, label, 0, rows);
+        layout_edit(layout, edit, 0, rows + 1);
+        layout_vmargin(layout, rows, 4);
+        if (rows > 0)
+            layout_vmargin(layout, rows - 1, 8);
+        rows += 2;
+    }
+    layout_hexpand(layout, 0);
+    return layout;
+}
+
 static void i_OnSettings(App *app, Event *e)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
@@ -7024,6 +7068,8 @@ static void i_OnSettings(App *app, Event *e)
     PopUp *chats = popup_create();
     Label *column_label = i_new_label();
     Layout *checks;
+    Layout *keys = i_otr_keys(app);
+    const uint32_t check_rows = cal_tray_available() != 0 ? 4 : 3;
     PopUp *column = popup_create();
     PopUp *text_size = popup_create();
     Button *show_log = i_new_check();
@@ -7132,7 +7178,7 @@ static void i_OnSettings(App *app, Event *e)
     layout_hmargin(size_row, 0, 8);
     layout_hexpand(size_row, 1);
     layout_layout(layout, size_row, 0, 0);
-    checks = layout_create(1, cal_tray_available() != 0 ? 4 : 3);
+    checks = layout_create(1, check_rows + (keys != NULL ? 1 : 0));
     form.apps = i_new_check();
     button_text(form.apps, "Show the app of each contact (WhatsApp, Telegram, XMPP)");
     button_state(form.apps, app->apps == TRUE ? ekGUI_ON : ekGUI_OFF);
@@ -7154,6 +7200,11 @@ static void i_OnSettings(App *app, Event *e)
         button_OnClick(form.tray, listener(&form, i_OnShowTray, SettingsForm));
         layout_button(checks, form.tray, 0, 3);
         layout_vmargin(checks, 2, 8);
+    }
+    if (keys != NULL)
+    {
+        layout_layout(checks, keys, 0, check_rows);
+        layout_vmargin(checks, check_rows - 1, 12);
     }
     layout_layout(layout, checks, 0, 1);
     layout_label(layout, result, 0, 2);

@@ -82,6 +82,7 @@ bool_t cal_xmpp_send_file(XmppBackend *backend, const char_t *jid, const char_t 
 bool_t cal_xmpp_writing(XmppBackend *backend, const char_t *jid, const bool_t writing);
 bool_t cal_xmpp_set_status(XmppBackend *backend, const cal_status_t status, const char_t *text);
 bool_t cal_xmpp_add_buddy(XmppBackend *backend, const char_t *jid, const char_t *name);
+void cal_xmpp_otr_key(XmppBackend *backend, char_t key[CAL_OTR_KEY_SIZE]);
 cal_otr_state_t cal_xmpp_otr_state(XmppBackend *backend, const char_t *jid);
 bool_t cal_xmpp_otr_restart(XmppBackend *backend, const char_t *jid, const bool_t encrypted);
 bool_t cal_xmpp_disconnect(XmppBackend *backend);

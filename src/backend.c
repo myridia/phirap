@@ -2823,6 +2823,23 @@ void cal_backend_attend(Backend *backend, const uint32_t index)
     }
 }
 
+bool_t cal_backend_otr_key(const Backend *backend, const uint32_t account, char_t key[CAL_OTR_KEY_SIZE])
+{
+    const Session *session;
+
+    key[0] = '\0';
+    if (backend == NULL || account >= backend->nsessions || cal_otr_available() == 0
+        || cal_xmpp_available() == FALSE)
+        return FALSE;
+    session = &backend->sessions[account];
+    if (i_is_telegram(session->account.protocol) == TRUE
+        || i_is_whatsapp(session->account.protocol) == TRUE)
+        return FALSE;
+    if (session->xmpp != NULL)
+        cal_xmpp_otr_key(session->xmpp, key);
+    return TRUE;
+}
+
 cal_otr_state_t cal_backend_otr_state(const Backend *backend, const uint32_t index)
 {
     const CalBuddy *buddy = cal_backend_buddy(backend, index);

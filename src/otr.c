@@ -412,6 +412,11 @@ static void i_OnConvertFree(void *data, ConnContext *context, char *text)
     free(text);
 }
 
+int cal_otr_available(void)
+{
+    return 1;
+}
+
 int cal_otr_init(void)
 {
     static int state = 0;
@@ -481,6 +486,15 @@ void cal_otr_destroy(CalOtr **otr)
     free((*otr)->plain);
     free(*otr);
     *otr = NULL;
+}
+
+void cal_otr_own_key(CalOtr *otr, char key[CAL_OTR_KEY_SIZE])
+{
+    char human[OTRL_PRIVKEY_FPRINT_HUMAN_LEN];
+
+    key[0] = '\0';
+    if (otrl_privkey_fingerprint(otr->user, human, otr->account, CAL_OTR_PROTOCOL) != NULL)
+        memcpy(key, human, CAL_OTR_KEY_SIZE);
 }
 
 char *cal_otr_sending(CalOtr *otr, const char *jid, const char *text)
@@ -603,6 +617,11 @@ void cal_otr_poll(CalOtr *otr)
 
 #else
 
+int cal_otr_available(void)
+{
+    return 0;
+}
+
 int cal_otr_init(void)
 {
     return 0;
@@ -619,6 +638,12 @@ CalOtr *cal_otr_create(const char *account, const char *folder, const CalOtrCall
 void cal_otr_destroy(CalOtr **otr)
 {
     (void)otr;
+}
+
+void cal_otr_own_key(CalOtr *otr, char key[CAL_OTR_KEY_SIZE])
+{
+    (void)otr;
+    key[0] = '\0';
 }
 
 char *cal_otr_sending(CalOtr *otr, const char *jid, const char *text)

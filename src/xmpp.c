@@ -105,6 +105,7 @@ struct _xmpp_backend_t
     CalOtr *otr;
     char_t otr_jid[128];
     bool_t otr_ending;
+    char_t otr_key[CAL_OTR_KEY_SIZE];
     XmppSecret *secrets;
     uint32_t secret_count;
     bool_t running;
@@ -548,12 +549,14 @@ static void i_close_otr(XmppBackend *backend)
     free(backend->secrets);
     backend->secrets = NULL;
     backend->secret_count = 0;
+    backend->otr_key[0] = '\0';
     bmutex_unlock(backend->mutex);
 }
 
 static void i_open_otr(XmppBackend *backend, const char_t *jid)
 {
     CalOtrCalls calls;
+    char_t key[CAL_OTR_KEY_SIZE];
 
     backend->otr_ending = FALSE;
     if (backend->otr != NULL && cal_otr_same_address(backend->otr_jid, jid) != 0)
@@ -565,6 +568,12 @@ static void i_open_otr(XmppBackend *backend, const char_t *jid)
     calls.changed = i_OnOtrChanged;
     bstd_sprintf(backend->otr_jid, sizeof(backend->otr_jid), "%s", jid);
     backend->otr = cal_otr_create(jid, backend->otr_folder, &calls);
+    if (backend->otr == NULL)
+        return;
+    cal_otr_own_key(backend->otr, key);
+    bmutex_lock(backend->mutex);
+    bstd_sprintf(backend->otr_key, sizeof(backend->otr_key), "%s", key);
+    bmutex_unlock(backend->mutex);
 }
 
 static void i_send_text(XmppBackend *backend, const CalXmppOut *item)
@@ -2085,6 +2094,20 @@ bool_t cal_xmpp_add_buddy(XmppBackend *backend, const char_t *jid, const char_t 
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", jid);
     bstd_sprintf(item.name, sizeof(item.name), "%s", name != NULL ? name : "");
     return i_push_out(backend, &item);
+}
+
+void cal_xmpp_otr_key(XmppBackend *backend, char_t key[CAL_OTR_KEY_SIZE])
+{
+    key[0] = '\0';
+#if PHIRAP_HAVE_XMPP
+    if (backend == NULL)
+        return;
+    bmutex_lock(backend->mutex);
+    bstd_sprintf(key, CAL_OTR_KEY_SIZE, "%s", backend->otr_key);
+    bmutex_unlock(backend->mutex);
+#else
+    unref(backend);
+#endif
 }
 
 cal_otr_state_t cal_xmpp_otr_state(XmppBackend *backend, const char_t *jid)
