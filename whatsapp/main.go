@@ -421,10 +421,11 @@ func main() {
 			default:
 				emit("undelivered", fields[1])
 			}
-		case fields[0] == "media" && len(fields) == 9 && b.client != nil:
+		case fields[0] == "media" && len(fields) == 10 && b.client != nil:
 			item := outgoingMedia{
 				chat: fields[1], id: fields[2], kind: fields[3], path: fields[4],
 				width: number(fields[5]), height: number(fields[6]), seconds: number(fields[7]), caption: fields[8],
+				poster: fields[9],
 			}
 			select {
 			case b.medias <- item:

@@ -47,6 +47,7 @@ type outgoingMedia struct {
 	height  uint32
 	seconds uint32
 	caption string
+	poster  string
 }
 
 type progress struct {
@@ -380,12 +381,16 @@ func (b *bridge) fileMessage(ctx context.Context, item outgoingMedia) (*waE2E.Me
 		return nil, err
 	}
 	if video {
+		var preview []byte
+		if item.poster != "" {
+			preview, _ = preparePoster(item.poster)
+		}
 		return &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
 			URL: &sent.URL, DirectPath: &sent.DirectPath, MediaKey: sent.MediaKey,
 			FileSHA256: sent.FileSHA256, FileEncSHA256: sent.FileEncSHA256, FileLength: &sent.FileLength,
 			StreamingSidecar: sent.StreamingSidecar, Mimetype: proto.String("video/mp4"),
 			Caption: caption(item.caption), Seconds: proto.Uint32(item.seconds),
-			Width: proto.Uint32(item.width), Height: proto.Uint32(item.height),
+			Width: proto.Uint32(item.width), Height: proto.Uint32(item.height), JPEGThumbnail: preview,
 		}}, nil
 	}
 	mimetype := mime.TypeByExtension(ending)

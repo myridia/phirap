@@ -16,6 +16,7 @@ const (
 	photoMaxSide   = 2560
 	photoMaxPixels = 100000000
 	previewSide    = 96
+	posterSide     = 240
 )
 
 func orientation(data []byte) int {
@@ -161,4 +162,23 @@ func preparePhoto(path string) (photo, preview []byte, width, height int, err er
 		return
 	}
 	return large.Bytes(), small.Bytes(), flat.Rect.Dx(), flat.Rect.Dy(), nil
+}
+
+func preparePoster(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	bounds := decoded.Bounds()
+	flat := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+	draw.Draw(flat, flat.Rect, decoded, bounds.Min, draw.Src)
+	var small bytes.Buffer
+	if err := jpeg.Encode(&small, shrunk(flat, posterSide), &jpeg.Options{Quality: 60}); err != nil {
+		return nil, err
+	}
+	return small.Bytes(), nil
 }

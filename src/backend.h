@@ -40,6 +40,8 @@ typedef struct _cal_file_t
 {
     const char_t *path;
     const char_t *caption;
+    const char_t *poster;
+    const char_t *thumbnail;
     uint64_t size;
     bool_t video;
     uint32_t seconds;

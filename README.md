@@ -119,7 +119,7 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - "Anna is writing..." above the message box, also while a voice message is recorded; in groups with the name of the writer. **Settings → Show others when I am writing** sends the same to others; it is off at first
 - The contact list shows the app of each contact (WhatsApp, Telegram, XMPP) in its own column; **Settings** turns it off
 - WhatsApp contacts and groups show their own pictures. They load slowly one after the other, those with chats first
-- Telegram and WhatsApp photos show inside the chat (a click opens them large); **📎 Attach** sends a photo, an MP4 video or any other file up to 2 GB with an optional text; on Linux files can also be dropped into the chat. Received videos, voice messages and files are downloaded with a click
+- Telegram and WhatsApp photos show inside the chat (a click opens them large); **📎 Attach** sends a photo, an MP4 video or any other file up to 2 GB with an optional text; on Linux files can also be dropped into the chat. Received videos, voice messages and files are downloaded with a click. A sent video gets a preview picture: the cover inside the MP4 file or, on Linux and macOS with `ffmpeg` installed, a picture from its start
 - The contact list and the tab window remember their size; with separate windows, every contact has their own chat window size
 - Messages of any length; Telegram allows about 4000 characters per message, so longer ones are sent in parts
 
