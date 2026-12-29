@@ -1,0 +1,24 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: phirap
+Upstream-Contact: veto <info@myridia.com>
+Source: https://github.com/myridia/phirap
+Comment: The package contains TDLib (libtdjson, Boost Software License 1.0,
+ https://github.com/tdlib/td) and the helper phirap-whatsapp, which is built
+ with the Go libraries listed in whatsapp/go.mod.
+
+Files: *
+Copyright: 2026 veto <info@myridia.com>
+License: GPL-3.0
+
+License: GPL-3.0
+ This package is free software: you can redistribute it and/or modify
+ it under the terms of version 3 of the GNU General Public License as
+ published by the Free Software Foundation.
+ .
+ This package is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+ .
+ On Debian systems, the complete text of version 3 of the GNU General
+ Public License can be found in `/usr/share/common-licenses/GPL-3'.

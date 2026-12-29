@@ -44,7 +44,9 @@ sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-
 - NAppGUI goes to `/usr/local/nappgui` (task **3**)
 - Debian and Ubuntu have no TDLib package, so task **8** builds it from source, which takes a while
 - Result: `build/Release/bin/phirap`
-- Release: `phirap-linux-x86_64.tar.gz`. Unpack it and start `phirap`. It needs Ubuntu 22.04, Debian 12 or newer, with GTK 3
+- Release, for Ubuntu 22.04, Debian 12 or newer:
+  - `phirap_0.1.0-1_amd64.deb`: install it with `sudo apt install ./phirap_0.1.0-1_amd64.deb`; it adds a menu entry
+  - `phirap-linux-x86_64.tar.gz`: unpack it and start `phirap`; it needs GTK 3
 
 ### macOS
 
@@ -135,12 +137,13 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - `CMakeLists.txt` — the shared part of the build
 - `cmake/` — one build file per system, the shared functions and libstrophe for Windows
 - `tools/package_linux.sh`, `package_macos.sh`, `package_windows.ps1` — pack a finished build with its libraries into `dist/`
+- `make_deb/` — the Debian package
 - `src/CMakeLists.txt` — desktop app target
 - `build.sh` — configure, build and run
 - `run.sh` — run an existing build
 - `ask.sh` / `ask.d/` — task runner; task 8 installs the full SDK and backend dependency set
 - `.github/workflows/control.yml` — single CI entry point with mcclim-style tag resolution
-- `.github/workflows/{linux,mac,windows}.yml` — reusable platform build and release workflows with optional `tag`
+- `.github/workflows/{linux,debian,mac,windows}.yml` — reusable platform build and release workflows with optional `tag`
 - `plan.md` — saved implementation plan and roadmap
 - `phirap.svg` — project logo
 - `phirap-small.svg` — the head only, used for the app and tray icons
