@@ -141,7 +141,7 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - `src/CMakeLists.txt` — desktop app target
 - `build.sh` — configure, build and run
 - `run.sh` — run an existing build
-- `ask.sh` / `ask.d/` — task runner; task 8 installs the full SDK and backend dependency set
+- `ask.sh` / `ask.d/` — task runner; task 8 installs the full SDK and backend dependency set, task 12 releases a new version
 - `.github/workflows/control.yml` — single CI entry point with mcclim-style tag resolution
 - `.github/workflows/{linux,debian,mac,windows}.yml` — reusable platform build and release workflows with optional `tag`
 - `plan.md` — saved implementation plan and roadmap
