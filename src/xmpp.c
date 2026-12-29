@@ -69,6 +69,7 @@ typedef struct _xmpp_secret_t
 {
     char_t jid[128];
     cal_otr_state_t state;
+    bool_t online;
 } XmppSecret;
 #endif
 
@@ -511,30 +512,56 @@ static void i_OnOtrNote(void *data, const char *jid, const char *text)
     i_otr_event((XmppBackend *)data, jid, "", text);
 }
 
-static void i_OnOtrChanged(void *data, const char *jid, const cal_otr_state_t state)
+static XmppSecret *i_secret(XmppBackend *backend, const char *jid)
 {
-    XmppBackend *backend = (XmppBackend *)data;
     uint32_t i;
 
-    bmutex_lock(backend->mutex);
     for (i = 0; i < backend->secret_count; i += 1)
     {
         if (cal_otr_same_address(backend->secrets[i].jid, jid) != 0)
-            break;
+            return &backend->secrets[i];
     }
-    if (i == backend->secret_count)
     {
         XmppSecret *larger = (XmppSecret *)realloc(backend->secrets, (i + 1) * sizeof(XmppSecret));
 
-        if (larger != NULL)
-        {
-            backend->secrets = larger;
-            backend->secret_count += 1;
-            bstd_sprintf(larger[i].jid, sizeof(larger[i].jid), "%s", jid);
-        }
+        if (larger == NULL)
+            return NULL;
+        backend->secrets = larger;
+        backend->secret_count += 1;
+        memset(&larger[i], 0, sizeof(XmppSecret));
+        bstd_sprintf(larger[i].jid, sizeof(larger[i].jid), "%s", jid);
+        return &larger[i];
     }
-    if (i < backend->secret_count)
-        backend->secrets[i].state = state;
+}
+
+static void i_otr_presence(XmppBackend *backend, const char_t *jid, const bool_t online)
+{
+    XmppSecret *secret;
+    bool_t arrived = FALSE;
+
+    if (backend->otr == NULL || cal_otr_is_known(backend->otr, jid) == 0)
+        return;
+    bmutex_lock(backend->mutex);
+    secret = i_secret(backend, jid);
+    if (secret != NULL)
+    {
+        arrived = online == TRUE && secret->online == FALSE ? TRUE : FALSE;
+        secret->online = online;
+    }
+    bmutex_unlock(backend->mutex);
+    if (arrived == TRUE)
+        cal_otr_start(backend->otr, jid);
+}
+
+static void i_OnOtrChanged(void *data, const char *jid, const cal_otr_state_t state)
+{
+    XmppBackend *backend = (XmppBackend *)data;
+    XmppSecret *secret;
+
+    bmutex_lock(backend->mutex);
+    secret = i_secret(backend, jid);
+    if (secret != NULL)
+        secret->state = state;
     bmutex_unlock(backend->mutex);
     i_otr_event(backend, jid, "",
                 state == ekCAL_OTR_ON ? "Messages are now encrypted (OTR)"
@@ -557,8 +584,13 @@ static void i_open_otr(XmppBackend *backend, const char_t *jid)
 {
     CalOtrCalls calls;
     char_t key[CAL_OTR_KEY_SIZE];
+    uint32_t i;
 
     backend->otr_ending = FALSE;
+    bmutex_lock(backend->mutex);
+    for (i = 0; i < backend->secret_count; i += 1)
+        backend->secrets[i].online = FALSE;
+    bmutex_unlock(backend->mutex);
     if (backend->otr != NULL && cal_otr_same_address(backend->otr_jid, jid) != 0)
         return;
     i_close_otr(backend);
@@ -1693,6 +1725,8 @@ static int i_presence_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *us
     status_text = status_child != NULL ? xmpp_stanza_get_text_ptr(status_child) : NULL;
     bstd_sprintf(event.text, sizeof(event.text), "%s", status_text != NULL ? status_text : "");
     i_push_event(backend, &event);
+    if (xmpp_stanza_get_type(stanza) == NULL || event.status == ekCAL_OFFLINE)
+        i_otr_presence(backend, event.jid, event.status != ekCAL_OFFLINE ? TRUE : FALSE);
     if (event.status != ekCAL_OFFLINE)
         i_photo_presence(backend, conn, stanza, event.jid);
 

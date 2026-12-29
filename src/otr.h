@@ -28,6 +28,7 @@ void cal_otr_own_key(CalOtr *otr, char key[CAL_OTR_KEY_SIZE]);
 char *cal_otr_sending(CalOtr *otr, const char *jid, const char *text);
 char *cal_otr_receiving(CalOtr *otr, const char *jid, const char *text);
 cal_otr_state_t cal_otr_state(CalOtr *otr, const char *jid);
+int cal_otr_is_known(CalOtr *otr, const char *jid);
 void cal_otr_start(CalOtr *otr, const char *jid);
 void cal_otr_stop(CalOtr *otr, const char *jid);
 void cal_otr_stop_all(CalOtr *otr);

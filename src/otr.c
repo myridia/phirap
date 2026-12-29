@@ -35,7 +35,7 @@ int cal_otr_same_address(const char *left, const char *right)
 #include <libotr/instag.h>
 
 #define CAL_OTR_PROTOCOL "xmpp"
-#define CAL_OTR_QUERY "?OTRv23?\nThis contact would like to continue the encrypted conversation (OTR)."
+#define CAL_OTR_QUERY "?OTRv23?\nI would like to encrypt this conversation (OTR), but your program does not support it."
 
 struct _cal_otr_t
 {
@@ -574,6 +574,18 @@ cal_otr_state_t cal_otr_state(CalOtr *otr, const char *jid)
     return state;
 }
 
+int cal_otr_is_known(CalOtr *otr, const char *jid)
+{
+    char *name = i_address(jid);
+    const ConnContext *context = NULL;
+
+    if (name != NULL)
+        context = otrl_context_find(otr->user, name, otr->account, CAL_OTR_PROTOCOL, OTRL_INSTAG_MASTER,
+                                    0, NULL, NULL, NULL);
+    free(name);
+    return context != NULL && context->fingerprint_root.next != NULL ? 1 : 0;
+}
+
 void cal_otr_start(CalOtr *otr, const char *jid)
 {
     otr->calls.send(otr->calls.data, jid, CAL_OTR_QUERY);
@@ -667,6 +679,13 @@ cal_otr_state_t cal_otr_state(CalOtr *otr, const char *jid)
     (void)otr;
     (void)jid;
     return ekCAL_OTR_OFF;
+}
+
+int cal_otr_is_known(CalOtr *otr, const char *jid)
+{
+    (void)otr;
+    (void)jid;
+    return 0;
 }
 
 void cal_otr_start(CalOtr *otr, const char *jid)

@@ -110,6 +110,8 @@ static void i_focus_input(App *app, Chat *chat);
 static void i_refresh_chat(Chat *chat);
 static bool_t i_ask_delete(Chat *chat, const char_t *text);
 static void i_show_notice(Chat *chat, const char_t *text);
+static void i_restart_otr(Chat *chat, const bool_t encrypted);
+static real32_t i_measure(const Font *font, const char_t *text, const uint32_t length);
 
 typedef struct _span_t
 {
@@ -1754,8 +1756,39 @@ static void i_OnListExit(App *app, Event *e)
 
 static const char_t *i_otr_label(const cal_otr_state_t state)
 {
-    return state == ekCAL_OTR_ON ? "🔒 Encrypted - "
-           : state == ekCAL_OTR_ENDED ? "⚠ Encryption ended - " : "";
+    return state == ekCAL_OTR_ON ? "🔒 Encrypted"
+           : state == ekCAL_OTR_ENDED ? "🔓 Encryption ended" : "🔓 Not encrypted";
+}
+
+static real32_t i_lock_width(Chat *chat)
+{
+    const App *app = chat->app;
+    const uint32_t index = i_chat_index(chat->app, chat);
+    char_t key[CAL_OTR_KEY_SIZE];
+    const char_t *label;
+
+    if (index >= PHIRAP_MAX_BUDDIES
+        || cal_backend_otr_key(app->backend, cal_backend_buddy_account(app->backend, index), key) == FALSE)
+        return 0;
+    label = i_otr_label(cal_backend_otr_state(app->backend, index));
+    return i_measure(app->list_small, label, (uint32_t)strlen(label)) + 20 * i_scale;
+}
+
+static void i_OnHeaderClick(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    const real32_t lock = i_lock_width(chat);
+    S2Df size;
+
+    view_get_size(chat->header, &size);
+    if (lock > 0 && p->x >= size.width - lock)
+    {
+        if (cal_backend_otr_state(chat->app->backend, i_chat_index(chat->app, chat)) == ekCAL_OTR_ON)
+            i_set_status(chat->app, "This conversation is encrypted (OTR).");
+        else
+            i_restart_otr(chat, TRUE);
+    }
+    i_focus_input(chat->app, chat);
 }
 
 static void i_OnChatHeader(Chat *chat, Event *e)
@@ -1769,7 +1802,8 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     const Image *photo;
     cal_status_t status;
     const cal_otr_state_t otr = cal_backend_otr_state(app->backend, index);
-    char_t line[256];
+    const real32_t lock = i_lock_width(chat);
+    char_t line[192];
     char_t *line_end;
     S2Df size;
 
@@ -1794,29 +1828,33 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     }
 
     if (buddy->status_text[0] != '\0')
-        bstd_sprintf(line, sizeof(line), "%s%s - %s", i_otr_label(otr), i_status_name(status),
-                     buddy->status_text);
+        bstd_sprintf(line, sizeof(line), "%s - %s", i_status_name(status), buddy->status_text);
     else
-        bstd_sprintf(line, sizeof(line), "%s%s", i_otr_label(otr), i_status_name(status));
+        bstd_sprintf(line, sizeof(line), "%s", i_status_name(status));
     line_end = strpbrk(line, "\r\n");
     if (line_end != NULL)
         *line_end = '\0';
 
     draw_text_align(p->ctx, ekLEFT, ekCENTER);
     draw_text_trim(p->ctx, ekELLIPEND);
-    draw_text_width(p->ctx, size.width > text_x + 20 ? size.width - text_x - 8 : 12);
+    draw_text_width(p->ctx, size.width > text_x + lock + 20 ? size.width - text_x - lock - 8 : 12);
     draw_font(p->ctx, app->list_font);
     draw_text_color(p->ctx, gui_label_color());
     draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
               size.height * 0.32f);
     draw_font(p->ctx, app->list_small);
+    draw_text_color(p->ctx, i_soft_color());
+    draw_text(p->ctx, line, text_x, size.height * 0.72f);
+    if (lock == 0)
+        return;
+    draw_text_width(p->ctx, lock);
     if (otr == ekCAL_OTR_ON)
         draw_text_color(p->ctx, gui_alt_color(color_rgb(20, 125, 60), color_rgb(100, 210, 135)));
     else if (otr == ekCAL_OTR_ENDED)
         draw_text_color(p->ctx, gui_alt_color(color_rgb(185, 40, 30), color_rgb(250, 130, 115)));
     else
         draw_text_color(p->ctx, i_soft_color());
-    draw_text(p->ctx, line, text_x, size.height * 0.72f);
+    draw_text(p->ctx, i_otr_label(otr), size.width - lock + 8 * i_scale, size.height / 2);
 }
 
 static void i_write_message(TextView *view, const CalMessage *message)
@@ -4708,6 +4746,7 @@ static void i_open_chat(App *app, const uint32_t index)
     chat->header = view_create();
     view_size(chat->header, s2df(CAL_CHAT_WIDTH * i_scale, (real32_t)i_row_height() + 8));
     view_OnDraw(chat->header, listener(chat, i_OnChatHeader, Chat));
+    view_OnClick(chat->header, listener(chat, i_OnHeaderClick, Chat));
     chat->text = i_new_textview();
     chat->rich = view_custom(TRUE, TRUE);
     chat->body = panel_create();
@@ -7403,7 +7442,7 @@ static void i_restart_otr(Chat *chat, const bool_t encrypted)
     if (cal_backend_otr_restart(chat->app->backend, i_chat_index(chat->app, chat), encrypted) == FALSE)
         i_set_status(chat->app, "This account is not connected.");
     else if (encrypted == TRUE)
-        i_set_status(chat->app, "Asking the contact to encrypt again...");
+        i_set_status(chat->app, "Asking the contact to encrypt...");
 }
 
 static void i_OnBarEncrypt(Chat *chat, Event *e)
