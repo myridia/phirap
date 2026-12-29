@@ -1,0 +1,38 @@
+Source: phirap
+Section: net
+Priority: optional
+Maintainer: veto <info@myridia.com>
+Rules-Requires-Root: no
+Build-Depends:
+ debhelper-compat (= 13),
+ build-essential,
+ cmake,
+ libcurl4-openssl-dev,
+ libenchant-2-dev,
+ libexpat1-dev,
+ libglu1-mesa-dev,
+ libgtk-3-dev,
+ libssl-dev,
+ libstrophe-dev,
+ libwebp-dev,
+ mesa-common-dev,
+ patchelf,
+ pkg-config,
+ zlib1g-dev,
+Standards-Version: 4.6.0
+Homepage: https://github.com/myridia/phirap
+
+Package: phirap
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ ca-certificates,
+ libcurl4 | libcurl3-gnutls,
+Recommends:
+ fonts-noto-color-emoji,
+ hunspell-en-us,
+Description: desktop messenger with a classic buddy list
+ Phirap is a basic messenger for XMPP, Telegram and WhatsApp. It shows the
+ contacts of all accounts in one list, in the style of Pidgin, and opens
+ conversations in tabs or in separate windows.

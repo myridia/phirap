@@ -1,0 +1,140 @@
+name: Debian
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (leave empty to skip release)'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag from caller (leave empty to use pushed tag)'
+        required: false
+        type: string
+    secrets:
+      API_ID:
+        required: true
+      API_HASH:
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+  packages: none
+
+jobs:
+  build:
+    if: github.repository_owner == 'myridia'
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    steps:
+      - name: Dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y build-essential git cmake pkg-config gperf patchelf ca-certificates curl zstd \
+            debhelper dpkg-dev fakeroot \
+            libgtk-3-dev mesa-common-dev libglu1-mesa-dev \
+            libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libwebp-dev libenchant-2-dev \
+            libcurl4-openssl-dev
+
+      - name: TDLib cache
+        id: tdlib
+        uses: actions/cache@v6
+        with:
+          path: ~/tdlib
+          key: tdlib-container-ubuntu-22.04-1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
+
+      - name: TDLib (only when it is not in the cache)
+        if: steps.tdlib.outputs.cache-hit != 'true'
+        run: |
+          git init tdlib_src
+          cd tdlib_src
+          git fetch --depth 1 https://github.com/tdlib/td.git 1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
+          git checkout FETCH_HEAD
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/tdlib"
+          cmake --build build -j 4
+          cmake --install build --strip
+
+      - name: Nappgui
+        run: |
+          git clone --depth 1 https://github.com/frang75/nappgui_src.git
+          cd nappgui_src
+          cmake -S . -B build -DNAPPGUI_DEMO=NO -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j 4
+          cmake --install build --config Release --prefix /usr/local/nappgui
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: whatsapp/go.mod
+          cache-dependency-path: whatsapp/go.sum
+
+      - name: Telegram app config
+        shell: bash
+        env:
+          TELEGRAM_API_ID: ${{ secrets.API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          if [ -z "$TELEGRAM_API_ID" ] || [ -z "$TELEGRAM_API_HASH" ]; then
+            echo "API_ID and API_HASH secrets are required"
+            exit 1
+          fi
+          printf '{\n  "api_id": "%s",\n  "api_hash": "%s"\n}\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > telegram-app.json
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$tag" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "No release tag (not a tag push and no tag input); skipping release"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+          version="${tag#v}"
+          if [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            sed -i "1s/([^)]*)/($version-1)/" make_deb/src/debian/changelog
+          fi
+          head -n 1 make_deb/src/debian/changelog
+
+      - name: Build
+        run: |
+          export PKG_CONFIG_PATH="$HOME/tdlib/lib/pkgconfig"
+          export GOCACHE="$(go env GOCACHE)"
+          export GOMODCACHE="$(go env GOMODCACHE)"
+          cd make_deb/src
+          dpkg-buildpackage -us -uc -b
+
+      - name: Show the package
+        run: |
+          dpkg-deb --info make_deb/phirap_*.deb
+          dpkg-deb --contents make_deb/phirap_*.deb
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: phirap-debian
+          path: make_deb/*.deb
+
+      - name: Release
+        if: steps.release.outputs.publish == 'true'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: 'make_deb/*.deb'
+          tag: ${{ steps.release.outputs.tag }}
+          overwrite: true
+          file_glob: true

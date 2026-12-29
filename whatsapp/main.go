@@ -230,6 +230,10 @@ func (b *bridge) handle(raw any) {
 		if !b.login {
 			b.seen(evt)
 		}
+	case *events.Receipt:
+		if !b.login {
+			b.receipt(evt)
+		}
 	case *events.Picture:
 		b.wantAvatar(b.phoneAddress(evt.JID, types.JID{}), true, true)
 	case *events.Message:

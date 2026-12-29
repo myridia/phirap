@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Phirap
+GenericName=Messenger
+Comment=Messenger for XMPP, Telegram and WhatsApp
+Exec=phirap
+Icon=phirap
+Terminal=false
+Categories=Network;InstantMessaging;

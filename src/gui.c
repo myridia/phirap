@@ -7,6 +7,7 @@
 #include "keys.h"
 #include "link.h"
 #include "mp4.h"
+#include "photo.h"
 #include "spell.h"
 #include "text.h"
 #include "theme.h"
@@ -33,6 +34,7 @@
 #define CAL_INPUT_LINES 2
 #define CAL_DELETE_YES 1000
 #define CAL_BAR_HEIGHT 28
+#define CAL_TICKS_WIDTH 20
 #define CAL_BAR_MENUS 3
 #define CAL_BUDDY_ROW_HEIGHT 44
 #define CAL_PHOTO_SIZE 36
@@ -42,6 +44,8 @@
 #define CAL_PICTURE_SIZE 300
 #define CAL_PICTURE_MAX_BYTES 10485760
 #define CAL_PICTURE_MAX_SIDE 9000
+#define CAL_XMPP_PHOTO_SIDE 2560
+#define CAL_XMPP_PNG_BYTES 1048576
 #define CAL_CAPTION_MAX 1000
 #define CAL_WAITING 64
 #define CAL_FILE_MAX_BYTES 2097152000u
@@ -2281,6 +2285,8 @@ static void i_layout_rich(Chat *chat, const real32_t width)
             if (note_width > text_width)
                 text_width = note_width;
         }
+        if (message->own == TRUE && text_width < time_width + CAL_TICKS_WIDTH * i_scale)
+            text_width = time_width + CAL_TICKS_WIDTH * i_scale;
         bubble->width = (text_width > time_width ? text_width : time_width) + 2 * padding;
         bubble->height = text_height + time_height + padding * 1.5f;
         bubble->x = message->own == TRUE
@@ -2326,6 +2332,24 @@ static void i_draw_mark(const Chat *chat, DCtx *ctx, const Bubble *bubble, const
         else if (i + 1 < last && run[1].y == run->y && to > run[1].start)
             right = run[1].x;
         draw_rect(ctx, ekFILL, text_x + left, text_y + run->y, right - left, chat->line_height);
+    }
+}
+
+static void i_draw_ticks(DCtx *ctx, const real32_t right, const real32_t middle, const uint32_t receipt,
+                         const color_t color)
+{
+    const uint32_t count = receipt >= PHIRAP_RECEIPT_DELIVERED ? 2 : 1;
+    uint32_t i;
+
+    draw_line_color(ctx, receipt == PHIRAP_RECEIPT_READ ? color_rgb(130, 255, 160) : color);
+    draw_line_width(ctx, 1.8f * i_scale);
+    for (i = 0; i < count; i += 1)
+    {
+        const real32_t x = right - (10 + 5 * (real32_t)i) * i_scale;
+
+        draw_line(ctx, x, middle, x + 3.5f * i_scale, middle + 3.5f * i_scale);
+        draw_line(ctx, x + 3.5f * i_scale, middle + 3.5f * i_scale, x + 10 * i_scale,
+                  middle - 4 * i_scale);
     }
 }
 
@@ -2421,8 +2445,19 @@ static void i_draw_bubble(Chat *chat, DCtx *ctx, const Bubble *bubble, const Cal
     draw_font(ctx, app->list_small);
     draw_text_color(ctx, time);
     draw_text_align(ctx, ekRIGHT, ekBOTTOM);
-    draw_text(ctx, message->time, bubble->x + bubble->width - padding,
-              bubble->y + bubble->height - padding * 0.4f);
+    if (own == TRUE && message->receipt > 0)
+    {
+        draw_text(ctx, message->time, bubble->x + bubble->width - padding - CAL_TICKS_WIDTH * i_scale,
+                  bubble->y + bubble->height - padding * 0.4f);
+        i_draw_ticks(ctx, bubble->x + bubble->width - padding,
+                     bubble->y + bubble->height - padding * 0.4f - font_height(app->list_small) / 2,
+                     message->receipt, time);
+    }
+    else
+    {
+        draw_text(ctx, message->time, bubble->x + bubble->width - padding,
+                  bubble->y + bubble->height - padding * 0.4f);
+    }
 }
 
 static void i_OnRichDraw(Chat *chat, Event *e)
@@ -3770,6 +3805,59 @@ static char_t *i_usable_photo(const char_t *path)
     return result;
 }
 
+static bool_t i_is_xmpp_chat(Chat *chat)
+{
+    const Backend *backend = chat->app->backend;
+    const uint32_t index = i_chat_index(chat->app, chat);
+    const CalAccount *account = NULL;
+
+    if (index < PHIRAP_MAX_BUDDIES)
+        account = cal_backend_account(backend, cal_backend_buddy_account(backend, index));
+    return account != NULL && i_protocol_index(account->protocol) == 0 ? TRUE : FALSE;
+}
+
+static char_t *i_reduced_photo(const char_t *path, uint32_t *width, uint32_t *height)
+{
+    Buffer *buffer = hfile_buffer(path, NULL);
+    Image *image = NULL;
+    Image *upright = NULL;
+    char_t target[1200];
+    char_t *result = NULL;
+
+    if (buffer == NULL)
+        return NULL;
+    if (buffer_size(buffer) <= CAL_PICTURE_MAX_BYTES
+        && i_photo_is_complete(buffer_data(buffer), buffer_size(buffer), CAL_PICTURE_MAX_SIDE,
+                               buffer_size(buffer) / 2) == TRUE)
+    {
+        if (buffer_data(buffer)[0] == 0x89 && buffer_size(buffer) <= CAL_XMPP_PNG_BYTES
+            && *width <= CAL_XMPP_PHOTO_SIDE && *height <= CAL_XMPP_PHOTO_SIDE)
+            result = cal_text_copy(path);
+        else
+            image = image_from_data(buffer_data(buffer), buffer_size(buffer));
+    }
+    if (image != NULL)
+    {
+        upright = cal_photo_upright(image, cal_photo_orientation(buffer_data(buffer), buffer_size(buffer)),
+                                    CAL_XMPP_PHOTO_SIDE);
+        image_destroy(&image);
+    }
+    buffer_destroy(&buffer);
+    if (upright != NULL)
+    {
+        if (image_codec(upright, ekJPG) == TRUE
+            && cal_backend_sent_photo_path(target, sizeof(target)) == TRUE
+            && image_to_file(upright, target, NULL) == TRUE)
+        {
+            *width = image_width(upright);
+            *height = image_height(upright);
+            result = cal_text_copy(target);
+        }
+        image_destroy(&upright);
+    }
+    return result;
+}
+
 static void i_offer_photo(Chat *chat, const char_t *chosen)
 {
     char_t *path = i_usable_photo(chosen);
@@ -3790,7 +3878,18 @@ static void i_offer_photo(Chat *chat, const char_t *chosen)
     else
     {
         caption = i_ask_caption(chat, image, "");
-        if (caption != NULL)
+        if (caption != NULL && i_is_xmpp_chat(chat) == TRUE)
+        {
+            char_t *reduced = i_reduced_photo(path, &width, &height);
+
+            cal_text_free(&path);
+            path = reduced;
+        }
+        if (caption != NULL && path == NULL)
+        {
+            i_show_notice(chat, "The photo could not be prepared for sending.");
+        }
+        else if (caption != NULL)
         {
             if (cal_backend_send_photo(chat->app->backend, i_chat_index(chat->app, chat), path,
                                        width, height, caption) == TRUE)
@@ -3896,7 +3995,7 @@ static void i_OnDropIdle(App *app, Event *e)
 
             chat->dropped = NULL;
             if (cal_backend_can_send_photo(app->backend, i_chat_index(app, chat)) == FALSE)
-                i_show_notice(chat, "Files can only be sent in Telegram and WhatsApp chats for now.");
+                i_show_notice(chat, "This build of Phirap cannot send files in this chat.");
             else if (path[0] != '\0')
                 i_offer_file(chat, path);
             else

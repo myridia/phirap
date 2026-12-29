@@ -63,6 +63,11 @@ function(phirap_use_webp_pkgconfig target)
   endif()
 endfunction()
 
+function(phirap_curl_enabled target)
+  target_compile_definitions(${target} PRIVATE PHIRAP_HAVE_CURL=1)
+  message(STATUS "Sending files over XMPP: enabled")
+endfunction()
+
 function(phirap_use_library_folders target)
   set(folders ${PHIRAP_XMPP_RPATH} ${PHIRAP_TELEGRAM_RPATH})
   if(folders)

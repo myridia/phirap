@@ -27,21 +27,24 @@ permissions:
 jobs:
   build:
     if: github.repository_owner == 'myridia'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
     steps:
       - name: Dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential git cmake pkg-config gperf patchelf \
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y build-essential git cmake pkg-config gperf patchelf ca-certificates curl zstd \
             libgtk-3-dev mesa-common-dev libglu1-mesa-dev \
-            libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libwebp-dev libenchant-2-dev
+            libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libwebp-dev libenchant-2-dev \
+            libcurl4-openssl-dev
 
       - name: TDLib cache
         id: tdlib
         uses: actions/cache@v6
         with:
           path: ~/tdlib
-          key: tdlib-ubuntu-22.04-1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
+          key: tdlib-container-ubuntu-22.04-1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
 
       - name: TDLib (only when it is not in the cache)
         if: steps.tdlib.outputs.cache-hit != 'true'
@@ -60,7 +63,7 @@ jobs:
           cd nappgui_src
           cmake -S . -B build -DNAPPGUI_DEMO=NO -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j 4
-          sudo cmake --install build --config Release --prefix /usr/local/nappgui
+          cmake --install build --config Release --prefix /usr/local/nappgui
 
       - name: Checkout
         uses: actions/checkout@v7

@@ -5,6 +5,9 @@
 
 #define PHIRAP_MAX_TEXT 512
 #define PHIRAP_PROGRESS_FAILED 255
+#define PHIRAP_RECEIPT_SENT 1
+#define PHIRAP_RECEIPT_DELIVERED 2
+#define PHIRAP_RECEIPT_READ 3
 #define PHIRAP_MESSAGE_EVENT "Message received"
 #define PHIRAP_PHOTO_LABEL "📷 Photo"
 #define PHIRAP_MAX_MESSAGES 1024
@@ -60,6 +63,7 @@ typedef struct _cal_message_t
     char_t id[32];
     char_t *server;
     uint64_t sent;
+    uint32_t receipt;
     bool_t own;
 } CalMessage;
 

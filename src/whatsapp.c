@@ -336,6 +336,13 @@ static void i_process_line(WhatsappBackend *backend, char_t *line)
         i_copy_name(event.id, sizeof(event.id), fields[2]);
         i_copy_name(event.text, sizeof(event.text), fields[3]);
     }
+    else if (strcmp(fields[0], "receipt") == 0 && count >= 4)
+    {
+        event.type = ekCAL_WA_EVENT_RECEIPT;
+        i_copy_name(event.jid, sizeof(event.jid), fields[1]);
+        event.progress = strcmp(fields[2], "3") == 0 ? PHIRAP_RECEIPT_READ : PHIRAP_RECEIPT_DELIVERED;
+        i_copy_name(event.text, sizeof(event.text), fields[3]);
+    }
     else if ((strcmp(fields[0], "revoked") == 0 || strcmp(fields[0], "revokefailed") == 0) && count >= 3)
     {
         event.type = strcmp(fields[0], "revoked") == 0 ? ekCAL_WA_EVENT_REVOKED

@@ -414,6 +414,104 @@ static void i_connection_changed(Backend *backend, Session *session, const char_
     i_push_event(backend, session, 0, ekCAL_EVENT_CONNECTION, text);
 }
 
+static CalMessage *i_find_message(Backend *backend, const uint32_t index, const char_t *id);
+
+static bool_t i_raise_receipt(CalMessage *message, const uint32_t receipt)
+{
+    if (message->own == FALSE || message->receipt >= receipt)
+        return FALSE;
+    message->receipt = receipt;
+    return TRUE;
+}
+
+static void i_receipts_changed(Backend *backend, Session *session, const uint32_t index)
+{
+    session->dirty = TRUE;
+    i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+}
+
+static void i_set_receipt(Backend *backend, Session *session, const char_t *handle,
+                          const char_t *id, const uint32_t receipt)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, handle);
+    const bool_t whatsapp = i_is_whatsapp(session->account.protocol);
+    bool_t changed = FALSE;
+    CalBuddy *buddy;
+    uint32_t i;
+
+    if (index >= PHIRAP_MAX_BUDDIES || id[0] == '\0')
+        return;
+    buddy = &backend->buddies[index];
+    for (i = buddy->message_count; i > 0; i -= 1)
+    {
+        const CalMessage *message = &buddy->messages[i - 1];
+        const char_t *known = whatsapp == TRUE ? message->server : message->id;
+
+        if (message->own == TRUE && known != NULL && strcmp(known, id) == 0)
+            break;
+    }
+    if (i == 0)
+        return;
+    changed = i_raise_receipt(&buddy->messages[i - 1], receipt);
+    if (whatsapp == FALSE && receipt == PHIRAP_RECEIPT_READ)
+    {
+        for (i -= 1; i > 0; i -= 1)
+        {
+            if (buddy->messages[i - 1].receipt > 0
+                && i_raise_receipt(&buddy->messages[i - 1], receipt) == TRUE)
+                changed = TRUE;
+        }
+    }
+    if (changed == TRUE)
+        i_receipts_changed(backend, session, index);
+}
+
+static void i_set_read_until(Backend *backend, Session *session, const char_t *handle,
+                             const char_t *last)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, handle);
+    const uint64_t until = (uint64_t)strtoull(last, NULL, 10);
+    bool_t changed = FALSE;
+    CalBuddy *buddy;
+    uint32_t i;
+
+    if (index >= PHIRAP_MAX_BUDDIES || until == 0)
+        return;
+    buddy = &backend->buddies[index];
+    for (i = 0; i < buddy->message_count; i += 1)
+    {
+        CalMessage *message = &buddy->messages[i];
+        const char_t *comma = message->server != NULL ? strrchr(message->server, ',') : NULL;
+        const uint64_t id = message->server != NULL
+                                ? (uint64_t)strtoull(comma != NULL ? comma + 1 : message->server, NULL, 10) : 0;
+
+        if (id > 0 && id <= until && i_raise_receipt(message, PHIRAP_RECEIPT_READ) == TRUE)
+            changed = TRUE;
+    }
+    if (changed == TRUE)
+        i_receipts_changed(backend, session, index);
+}
+
+static void i_set_xmpp_file(Backend *backend, Session *session, const CalXmppEvent *event)
+{
+    const uint32_t index = i_find_buddy(backend, session->id, event->jid);
+    CalMessage *message = i_find_message(backend, index, event->id);
+
+    if (message == NULL)
+        return;
+    if (event->type == ekCAL_XMPP_EVENT_PROGRESS)
+        message->progress = event->progress;
+    else
+        message->progress = event->type == ekCAL_XMPP_EVENT_FILE_SENT ? 0 : PHIRAP_PROGRESS_FAILED;
+    if (event->type == ekCAL_XMPP_EVENT_FILE_SENT
+        && i_raise_receipt(message, PHIRAP_RECEIPT_SENT) == TRUE)
+        session->dirty = TRUE;
+    if (event->type == ekCAL_XMPP_EVENT_FILE_FAILED)
+        i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, event->text);
+    else
+        i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
+}
+
 static void i_poll_xmpp_events(Backend *backend, Session *session)
 {
     CalXmppEvent event;
@@ -458,6 +556,15 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
         {
             i_set_writer(backend, session, event.jid, "", event.status == ekCAL_AVAILABLE ? 1 : 0, 60);
         }
+        else if (event.type == ekCAL_XMPP_EVENT_PROGRESS || event.type == ekCAL_XMPP_EVENT_FILE_SENT
+                 || event.type == ekCAL_XMPP_EVENT_FILE_FAILED)
+        {
+            i_set_xmpp_file(backend, session, &event);
+        }
+        else if (event.type == ekCAL_XMPP_EVENT_RECEIPT)
+        {
+            i_set_receipt(backend, session, event.jid, event.id, event.progress);
+        }
         else if (event.type == ekCAL_XMPP_EVENT_CONNECTION)
         {
             i_connection_changed(backend, session, event.text);
@@ -496,7 +603,10 @@ static void i_message_sent(Backend *backend, Session *session, const char_t *han
         return;
     cal_text_free(&message->server);
     message->server = all;
+    if (message->receipt < PHIRAP_RECEIPT_SENT)
+        message->receipt = PHIRAP_RECEIPT_SENT;
     session->dirty = TRUE;
+    i_push_event(backend, session, i_find_buddy(backend, session->id, handle), ekCAL_EVENT_CONTACTS, "");
 }
 
 static void i_message_revoked(Backend *backend, Session *session, const char_t *handle,
@@ -641,6 +751,10 @@ static void i_poll_telegram_events(Backend *backend, Session *session)
         else if (event.type == ekCAL_TG_EVENT_SENT)
         {
             i_message_sent(backend, session, event.jid, event.id, event.text);
+        }
+        else if (event.type == ekCAL_TG_EVENT_READ)
+        {
+            i_set_read_until(backend, session, event.jid, event.text);
         }
         else if (event.type == ekCAL_TG_EVENT_REVOKED || event.type == ekCAL_TG_EVENT_REVOKE_FAILED)
         {
@@ -797,7 +911,10 @@ static void i_poll_whatsapp_events(Backend *backend, Session *session)
                     if (event.when > 0)
                         message->sent = event.when;
                     if (event.own == TRUE)
+                    {
                         message->server = cal_text_copy(event.text);
+                        message->receipt = PHIRAP_RECEIPT_SENT;
+                    }
                 }
                 if (event.own == TRUE)
                     i_push_event(backend, session, index, ekCAL_EVENT_CONTACTS, "");
@@ -808,6 +925,10 @@ static void i_poll_whatsapp_events(Backend *backend, Session *session)
         else if (event.type == ekCAL_WA_EVENT_SENT)
         {
             i_message_sent(backend, session, event.jid, event.id, event.text);
+        }
+        else if (event.type == ekCAL_WA_EVENT_RECEIPT)
+        {
+            i_set_receipt(backend, session, event.jid, event.text, event.progress);
         }
         else if (event.type == ekCAL_WA_EVENT_REVOKED || event.type == ekCAL_WA_EVENT_REVOKE_FAILED)
         {
@@ -1945,7 +2066,8 @@ static bool_t i_store_session(const Backend *backend, const Session *session)
             i_write_escaped(file, message->id);
             fprintf(file, "|%llu|", (unsigned long long)message->size);
             i_write_escaped(file, message->server);
-            fprintf(file, "|%llu|\n", (unsigned long long)message->sent);
+            fprintf(file, "|%llu|%u|\n", (unsigned long long)message->sent,
+                    (unsigned)message->receipt);
         }
     }
 
@@ -2124,6 +2246,11 @@ static void i_restore_session(Backend *backend, const Session *session, const bo
             message->server = i_message_field(line, 13);
             text = i_message_field(line, 14);
             message->sent = text != NULL ? (uint64_t)strtoull(text, NULL, 10) : 0;
+            cal_text_free(&text);
+            text = i_message_field(line, 15);
+            message->receipt = text != NULL ? (uint32_t)strtoul(text, NULL, 10) : 0;
+            if (message->receipt > PHIRAP_RECEIPT_READ)
+                message->receipt = 0;
             cal_text_free(&text);
         }
     }
@@ -2594,13 +2721,18 @@ bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *te
         if (cal_whatsapp_send(session->whatsapp, buddy->handle, id, text) == FALSE)
             return FALSE;
     }
-    else if (cal_xmpp_send(session->xmpp, buddy->handle, text) == FALSE)
+    else if (cal_xmpp_send(session->xmpp, buddy->handle, id, text) == FALSE)
     {
         return FALSE;
     }
     message = i_add_message(backend, index, TRUE, text, NULL);
     if (message != NULL)
+    {
         bstd_sprintf(message->id, sizeof(message->id), "%s", id);
+        if (i_is_telegram(session->account.protocol) == FALSE
+            && i_is_whatsapp(session->account.protocol) == FALSE)
+            message->receipt = PHIRAP_RECEIPT_SENT;
+    }
     return TRUE;
 }
 
@@ -2675,9 +2807,10 @@ bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index)
     session = i_session(backend, backend->buddies[index].account);
     if (session == NULL)
         return FALSE;
-    return i_is_telegram(session->account.protocol) == TRUE
-                   || i_is_whatsapp(session->account.protocol) == TRUE
-               ? TRUE : FALSE;
+    if (i_is_telegram(session->account.protocol) == TRUE
+        || i_is_whatsapp(session->account.protocol) == TRUE)
+        return TRUE;
+    return cal_xmpp_can_send_files();
 }
 
 bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char_t *path,
@@ -2706,6 +2839,14 @@ bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char
         file.width = width;
         file.height = height;
         if (cal_whatsapp_send_file(session->whatsapp, buddy->handle, id, &file, TRUE) == FALSE)
+            return FALSE;
+    }
+    else if (i_is_telegram(session->account.protocol) == FALSE)
+    {
+        uint64_t size = 0;
+
+        if (bfile_lstat(path, NULL, &size, NULL, NULL) == FALSE || size == 0
+            || cal_xmpp_send_file(session->xmpp, buddy->handle, id, path, size, caption) == FALSE)
             return FALSE;
     }
     else if (cal_telegram_send_photo(session->telegram, buddy->handle, id, path, width, height,
@@ -2758,6 +2899,12 @@ bool_t cal_backend_send_file(Backend *backend, const uint32_t index, const CalFi
         if (cal_whatsapp_send_file(session->whatsapp, buddy->handle, id, file, FALSE) == FALSE)
             return FALSE;
     }
+    else if (i_is_telegram(session->account.protocol) == FALSE)
+    {
+        if (cal_xmpp_send_file(session->xmpp, buddy->handle, id, file->path, file->size,
+                               file->caption) == FALSE)
+            return FALSE;
+    }
     else if (cal_telegram_send_file(session->telegram, buddy->handle, id, file) == FALSE)
     {
         return FALSE;
@@ -2795,6 +2942,10 @@ bool_t cal_backend_fetch_file(Backend *backend, const uint32_t index, const uint
         if (cal_whatsapp_fetch_file(session->whatsapp, backend->buddies[index].handle, found->id,
                                     found->remote) == FALSE)
             return FALSE;
+    }
+    else if (i_is_telegram(session->account.protocol) == FALSE)
+    {
+        return FALSE;
     }
     else if (cal_telegram_fetch_file(session->telegram, backend->buddies[index].handle, found->id,
                                      found->remote) == FALSE)

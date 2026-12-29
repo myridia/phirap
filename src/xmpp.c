@@ -1,5 +1,6 @@
 #include "xmpp.h"
 #include "text.h"
+#include "upload.h"
 
 #include <nappgui.h>
 #include <core/core.h>
@@ -11,10 +12,56 @@
 #include <string.h>
 
 #define CAL_XMPP_CHAT_STATES "http://jabber.org/protocol/chatstates"
+#define CAL_XMPP_RECEIPTS "urn:xmpp:receipts"
+#define CAL_XMPP_MARKERS "urn:xmpp:chat-markers:0"
+#define CAL_XMPP_DISCO_INFO "http://jabber.org/protocol/disco#info"
+#define CAL_XMPP_DISCO_ITEMS "http://jabber.org/protocol/disco#items"
+#define CAL_XMPP_UPLOAD "urn:xmpp:http:upload:0"
+#define CAL_UPLOAD_ID "phirap-up-"
+#define CAL_UPLOAD_ITEMS_ID "phirap-up-items"
+#define CAL_UPLOAD_INFO_ID "phirap-up-info"
+#define CAL_XMPP_UPLOADS 8
+#define CAL_UPLOAD_TICK 50
+#define CAL_UPLOAD_TICKS(seconds) ((seconds) * 1000 / CAL_UPLOAD_TICK)
+#define CAL_XMPP_SERVICES 32
 
 #if PHIRAP_HAVE_XMPP
 #include <strophe.h>
 #define CAL_ROSTER_ID "phirap-roster"
+#endif
+
+#if PHIRAP_HAVE_XMPP
+typedef enum _xmpp_upload_state_t
+{
+    ekUPLOAD_FREE = 0,
+    ekUPLOAD_NEW,
+    ekUPLOAD_ASKED,
+    ekUPLOAD_READY,
+    ekUPLOAD_RUNNING,
+    ekUPLOAD_DONE,
+    ekUPLOAD_BROKEN
+} xmpp_upload_state_t;
+
+typedef struct _xmpp_upload_t
+{
+    xmpp_upload_state_t state;
+    XmppBackend *backend;
+    char_t jid[128];
+    char_t id[32];
+    char_t slot[32];
+    char_t error[160];
+    char_t *path;
+    char_t *caption;
+    char_t *put;
+    char_t *get;
+    char_t *headers;
+    File *file;
+    uint64_t size;
+    uint64_t position;
+    uint32_t waited;
+    uint32_t percent;
+    uint32_t shown;
+} XmppUpload;
 #endif
 
 struct _xmpp_backend_t
@@ -37,6 +84,15 @@ struct _xmpp_backend_t
     xmpp_conn_t *conn;
     CalXmppPhoto photos[CAL_XMPP_MAX_PHOTOS];
     uint32_t photo_count;
+    XmppUpload uploads[CAL_XMPP_UPLOADS];
+    uint32_t upload_number;
+    Thread *upload_thread;
+    bool_t upload_stop;
+    char_t domain[128];
+    char_t service[128];
+    uint64_t service_limit;
+    char_t asked[CAL_XMPP_SERVICES][128];
+    uint32_t asked_count;
     bool_t running;
     bool_t connected;
 #endif
@@ -206,6 +262,7 @@ static xmpp_stanza_t *i_text_child(xmpp_ctx_t *ctx, xmpp_stanza_t *parent,
                                    const char_t *name, const char_t *text)
 {
     xmpp_stanza_t *child;
+    xmpp_stanza_t *content;
 
     if (text == NULL || text[0] == '\0')
         return NULL;
@@ -214,7 +271,13 @@ static xmpp_stanza_t *i_text_child(xmpp_ctx_t *ctx, xmpp_stanza_t *parent,
     if (child == NULL)
         return NULL;
     xmpp_stanza_set_name(child, name);
-    xmpp_stanza_set_text(child, text);
+    content = xmpp_stanza_new(ctx);
+    if (content != NULL)
+    {
+        xmpp_stanza_set_text(content, text);
+        xmpp_stanza_add_child(child, content);
+        xmpp_stanza_release(content);
+    }
     xmpp_stanza_add_child(parent, child);
     return child;
 }
@@ -347,6 +410,24 @@ static int i_stop_handler(xmpp_ctx_t *ctx, void *userdata)
     return 1;
 }
 
+static void i_add_empty(xmpp_ctx_t *ctx, xmpp_stanza_t *message, const char_t *name, const char_t *space)
+{
+    xmpp_stanza_t *child = xmpp_stanza_new(ctx);
+
+    if (child == NULL)
+        return;
+    xmpp_stanza_set_name(child, name);
+    xmpp_stanza_set_ns(child, space);
+    xmpp_stanza_add_child(message, child);
+    xmpp_stanza_release(child);
+}
+
+static void i_want_receipt(xmpp_ctx_t *ctx, xmpp_stanza_t *message)
+{
+    i_add_empty(ctx, message, "request", CAL_XMPP_RECEIPTS);
+    i_add_empty(ctx, message, "markable", CAL_XMPP_MARKERS);
+}
+
 static void i_add_chat_state(xmpp_ctx_t *ctx, xmpp_stanza_t *message, const char_t *state)
 {
     xmpp_stanza_t *child = xmpp_stanza_new(ctx);
@@ -379,10 +460,11 @@ static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
 
         if (item.type == ekCAL_XMPP_OUT_MESSAGE)
         {
-            xmpp_stanza_t *message = xmpp_message_new(ctx, "chat", item.jid, NULL);
+            xmpp_stanza_t *message = xmpp_message_new(ctx, "chat", item.jid, item.name);
             if (message != NULL)
             {
                 xmpp_message_set_body(message, item.body);
+                i_want_receipt(ctx, message);
                 i_add_chat_state(ctx, message, "active");
                 xmpp_send(backend->conn, message);
                 xmpp_stanza_release(message);
@@ -413,6 +495,555 @@ static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
     return 1;
 }
 
+static char_t *i_child_text(xmpp_ctx_t *ctx, xmpp_stanza_t *stanza, const char_t *name);
+
+static const char_t *i_content_type(const char_t *path)
+{
+    static const char_t *types[][2] = {
+        {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"png", "image/png"}, {"gif", "image/gif"},
+        {"webp", "image/webp"}, {"heic", "image/heic"}, {"mp4", "video/mp4"}, {"m4v", "video/mp4"},
+        {"mov", "video/quicktime"}, {"webm", "video/webm"}, {"mp3", "audio/mpeg"},
+        {"ogg", "audio/ogg"}, {"oga", "audio/ogg"}, {"opus", "audio/ogg"}, {"m4a", "audio/mp4"},
+        {"wav", "audio/wav"}, {"pdf", "application/pdf"}, {"txt", "text/plain"},
+        {"zip", "application/zip"}};
+    const char_t *ending = strrchr(path, '.');
+    char_t lower[8];
+    uint32_t i;
+
+    if (ending == NULL || strlen(ending + 1) >= sizeof(lower))
+        return "application/octet-stream";
+    for (i = 0; ending[i + 1] != '\0'; i += 1)
+        lower[i] = ending[i + 1] >= 'A' && ending[i + 1] <= 'Z' ? (char_t)(ending[i + 1] + 32)
+                                                                : ending[i + 1];
+    lower[i] = '\0';
+    for (i = 0; i < sizeof(types) / sizeof(types[0]); i += 1)
+    {
+        if (strcmp(lower, types[i][0]) == 0)
+            return types[i][1];
+    }
+    return "application/octet-stream";
+}
+
+static const char_t *i_path_name(const char_t *path)
+{
+    const char_t *name = path;
+
+    for (; *path != '\0'; path += 1)
+    {
+        if (*path == '/' || *path == '\\')
+            name = path + 1;
+    }
+    return name;
+}
+
+static void i_upload_event(XmppBackend *backend, const XmppUpload *upload,
+                           const cal_xmpp_event_type_t type, const char_t *text)
+{
+    CalXmppEvent event;
+
+    memset(&event, 0, sizeof(event));
+    event.type = type;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", upload->jid);
+    bstd_sprintf(event.id, sizeof(event.id), "%s", upload->id);
+    bstd_sprintf(event.text, sizeof(event.text), "%s", text);
+    event.progress = upload->shown;
+    i_push_event(backend, &event);
+}
+
+static void i_upload_free(XmppBackend *backend, XmppUpload *upload)
+{
+    bmutex_lock(backend->mutex);
+    cal_text_free(&upload->path);
+    cal_text_free(&upload->caption);
+    cal_text_free(&upload->put);
+    cal_text_free(&upload->get);
+    cal_text_free(&upload->headers);
+    memset(upload, 0, sizeof(*upload));
+    bmutex_unlock(backend->mutex);
+}
+
+static void i_upload_failed(XmppBackend *backend, XmppUpload *upload, const char_t *text)
+{
+    i_upload_event(backend, upload, ekCAL_XMPP_EVENT_FILE_FAILED, text);
+    i_upload_free(backend, upload);
+}
+
+static void i_set_upload_state(XmppBackend *backend, XmppUpload *upload, const xmpp_upload_state_t state)
+{
+    bmutex_lock(backend->mutex);
+    upload->state = state;
+    bmutex_unlock(backend->mutex);
+}
+
+static size_t i_upload_read(void *data, char *buffer, size_t size)
+{
+    XmppUpload *upload = (XmppUpload *)data;
+    uint32_t length = 0;
+    ferror_t error = ekFOK;
+
+    if (size > 1048576)
+        size = 1048576;
+    if (bfile_read(upload->file, (byte_t *)buffer, (uint32_t)size, &length, &error) == FALSE)
+        return upload->position == upload->size ? 0 : CAL_UPLOAD_READ_FAILED;
+    upload->position += length;
+    return (size_t)length;
+}
+
+static int i_upload_step(void *data, unsigned int percent)
+{
+    XmppUpload *upload = (XmppUpload *)data;
+    bool_t stop;
+
+    bmutex_lock(upload->backend->mutex);
+    upload->percent = percent;
+    stop = upload->backend->upload_stop;
+    bmutex_unlock(upload->backend->mutex);
+    return stop == TRUE ? 0 : 1;
+}
+
+static uint32_t i_upload_main(XmppUpload *upload)
+{
+    CalUpload request;
+    char error[160];
+    int done = 0;
+
+    memset(&request, 0, sizeof(request));
+    error[0] = '\0';
+    upload->file = bfile_open(upload->path, ekREAD, NULL);
+    if (upload->file != NULL)
+    {
+        request.url = upload->put;
+        request.headers = upload->headers;
+        request.size = upload->size;
+        request.data = upload;
+        request.read = i_upload_read;
+        request.step = i_upload_step;
+        done = cal_upload_run(&request, error, sizeof(error));
+        bfile_close(&upload->file);
+    }
+    else
+    {
+        bstd_sprintf(error, sizeof(error), "%s", "The file could not be read.");
+    }
+    bstd_sprintf(upload->error, sizeof(upload->error), "%s", error);
+    i_set_upload_state(upload->backend, upload, done != 0 ? ekUPLOAD_DONE : ekUPLOAD_BROKEN);
+    return 0;
+}
+
+static void i_upload_join(XmppBackend *backend)
+{
+    if (backend->upload_thread == NULL)
+        return;
+    bthread_wait(backend->upload_thread);
+    bthread_close(&backend->upload_thread);
+}
+
+static void i_send_query(xmpp_conn_t *conn, const char_t *to, const char_t *id, const char_t *space)
+{
+    xmpp_ctx_t *ctx = xmpp_conn_get_context(conn);
+    xmpp_stanza_t *iq = xmpp_iq_new(ctx, "get", id);
+    xmpp_stanza_t *query;
+
+    if (iq == NULL)
+        return;
+    xmpp_stanza_set_to(iq, to);
+    query = xmpp_stanza_new(ctx);
+    if (query != NULL)
+    {
+        xmpp_stanza_set_name(query, "query");
+        xmpp_stanza_set_ns(query, space);
+        xmpp_stanza_add_child(iq, query);
+        xmpp_stanza_release(query);
+        xmpp_send(conn, iq);
+    }
+    xmpp_stanza_release(iq);
+}
+
+static void i_ask_service(XmppBackend *backend, xmpp_conn_t *conn, const char_t *jid)
+{
+    if (backend->asked_count == CAL_XMPP_SERVICES || strlen(jid) >= sizeof(backend->asked[0]))
+        return;
+    bstd_sprintf(backend->asked[backend->asked_count], sizeof(backend->asked[0]), "%s", jid);
+    backend->asked_count += 1;
+    i_send_query(conn, jid, CAL_UPLOAD_INFO_ID, CAL_XMPP_DISCO_INFO);
+}
+
+static void i_find_upload_service(XmppBackend *backend, xmpp_conn_t *conn)
+{
+    const char_t *domain;
+    size_t length;
+
+    backend->service[0] = '\0';
+    backend->service_limit = 0;
+    backend->asked_count = 0;
+    bmutex_lock(backend->mutex);
+    domain = strchr(backend->jid, '@');
+    domain = domain != NULL ? domain + 1 : backend->jid;
+    length = strcspn(domain, "/");
+    memcpy(backend->domain, domain, length);
+    backend->domain[length] = '\0';
+    bmutex_unlock(backend->mutex);
+    i_ask_service(backend, conn, backend->domain);
+    i_send_query(conn, backend->domain, CAL_UPLOAD_ITEMS_ID, CAL_XMPP_DISCO_ITEMS);
+}
+
+static void i_read_upload_info(XmppBackend *backend, xmpp_ctx_t *ctx, xmpp_stanza_t *query,
+                               const char_t *from)
+{
+    xmpp_stanza_t *child;
+    uint64_t limit = 0;
+    bool_t found = FALSE;
+
+    for (child = xmpp_stanza_get_children(query); child != NULL; child = xmpp_stanza_get_next(child))
+    {
+        const char_t *name = xmpp_stanza_get_name(child);
+        xmpp_stanza_t *field;
+
+        if (name == NULL)
+            continue;
+        if (strcmp(name, "feature") == 0)
+        {
+            const char_t *feature = xmpp_stanza_get_attribute(child, "var");
+
+            if (feature != NULL && strcmp(feature, CAL_XMPP_UPLOAD) == 0)
+                found = TRUE;
+            continue;
+        }
+        if (strcmp(name, "x") != 0)
+            continue;
+        for (field = xmpp_stanza_get_children(child); field != NULL; field = xmpp_stanza_get_next(field))
+        {
+            const char_t *variable = xmpp_stanza_get_attribute(field, "var");
+            char_t *value;
+
+            if (variable == NULL || strcmp(variable, "max-file-size") != 0)
+                continue;
+            value = i_child_text(ctx, field, "value");
+            if (value != NULL)
+                limit = (uint64_t)strtod(value, NULL);
+            cal_text_free(&value);
+        }
+    }
+    if (found == FALSE || backend->service[0] != '\0')
+        return;
+    bstd_sprintf(backend->service, sizeof(backend->service), "%s", from);
+    backend->service_limit = limit;
+}
+
+static char_t *i_read_headers(xmpp_ctx_t *ctx, xmpp_stanza_t *put, const char_t *type)
+{
+    static const char_t *allowed[] = {"Authorization", "Cookie", "Expires"};
+    char_t *headers = cal_text_format("Content-Type: %s\n", type);
+    xmpp_stanza_t *child;
+
+    for (child = xmpp_stanza_get_children(put); child != NULL; child = xmpp_stanza_get_next(child))
+    {
+        const char_t *tag = xmpp_stanza_get_name(child);
+        const char_t *name = xmpp_stanza_get_attribute(child, "name");
+        char_t *value;
+        uint32_t i;
+
+        if (tag == NULL || name == NULL || strcmp(tag, "header") != 0)
+            continue;
+        value = xmpp_stanza_get_text(child);
+        for (i = 0; value != NULL && i < sizeof(allowed) / sizeof(allowed[0]); i += 1)
+        {
+            if (str_equ_nocase(name, allowed[i]) == TRUE && strpbrk(value, "\r\n") == NULL
+                && headers != NULL)
+            {
+                char_t *longer = cal_text_format("%s%s: %s\n", headers, allowed[i], value);
+
+                cal_text_free(&headers);
+                headers = longer;
+            }
+        }
+        if (value != NULL)
+            xmpp_free(ctx, value);
+    }
+    return headers;
+}
+
+static void i_read_slot(XmppBackend *backend, xmpp_ctx_t *ctx, xmpp_stanza_t *stanza,
+                        XmppUpload *upload)
+{
+    xmpp_stanza_t *slot = xmpp_stanza_get_child_by_name(stanza, "slot");
+    xmpp_stanza_t *put = slot != NULL ? xmpp_stanza_get_child_by_name(slot, "put") : NULL;
+    xmpp_stanza_t *get = slot != NULL ? xmpp_stanza_get_child_by_name(slot, "get") : NULL;
+    const char_t *put_url = put != NULL ? xmpp_stanza_get_attribute(put, "url") : NULL;
+    const char_t *get_url = get != NULL ? xmpp_stanza_get_attribute(get, "url") : NULL;
+
+    if (put_url == NULL || get_url == NULL || strncmp(put_url, "https://", 8) != 0
+        || strncmp(get_url, "https://", 8) != 0)
+    {
+        i_upload_failed(backend, upload, "Your XMPP server gave no safe address for the file.");
+        return;
+    }
+    upload->put = cal_text_copy(put_url);
+    upload->get = cal_text_copy(get_url);
+    upload->headers = i_read_headers(ctx, put, i_content_type(upload->path));
+    if (upload->put == NULL || upload->get == NULL || upload->headers == NULL)
+        i_upload_failed(backend, upload, "Not enough memory to send the file.");
+    else
+        i_set_upload_state(backend, upload, ekUPLOAD_READY);
+}
+
+static bool_t i_upload_iq(XmppBackend *backend, xmpp_conn_t *conn, xmpp_stanza_t *stanza)
+{
+    xmpp_ctx_t *ctx = xmpp_conn_get_context(conn);
+    const char_t *id = xmpp_stanza_get_id(stanza);
+    const char_t *type = xmpp_stanza_get_type(stanza);
+    const char_t *from = xmpp_stanza_get_from(stanza);
+    const bool_t result = type != NULL && strcmp(type, "result") == 0 ? TRUE : FALSE;
+    xmpp_stanza_t *query = xmpp_stanza_get_child_by_name(stanza, "query");
+    uint32_t i;
+
+    if (id == NULL || strncmp(id, CAL_UPLOAD_ID, strlen(CAL_UPLOAD_ID)) != 0)
+        return FALSE;
+    if (type == NULL || from == NULL || (result == FALSE && strcmp(type, "error") != 0))
+        return TRUE;
+    if (strcmp(id, CAL_UPLOAD_ITEMS_ID) == 0)
+    {
+        xmpp_stanza_t *item;
+
+        if (result == FALSE || query == NULL || strcmp(from, backend->domain) != 0)
+            return TRUE;
+        for (item = xmpp_stanza_get_children(query); item != NULL; item = xmpp_stanza_get_next(item))
+        {
+            const char_t *jid = xmpp_stanza_get_attribute(item, "jid");
+
+            if (jid != NULL && jid[0] != '\0')
+                i_ask_service(backend, conn, jid);
+        }
+        return TRUE;
+    }
+    if (strcmp(id, CAL_UPLOAD_INFO_ID) == 0)
+    {
+        for (i = 0; result == TRUE && query != NULL && i < backend->asked_count; i += 1)
+        {
+            if (strcmp(backend->asked[i], from) == 0)
+            {
+                i_read_upload_info(backend, ctx, query, from);
+                break;
+            }
+        }
+        return TRUE;
+    }
+    if (strcmp(from, backend->service) != 0)
+        return TRUE;
+    for (i = 0; i < CAL_XMPP_UPLOADS; i += 1)
+    {
+        XmppUpload *upload = &backend->uploads[i];
+
+        if (upload->state != ekUPLOAD_ASKED || strcmp(upload->slot, id) != 0)
+            continue;
+        if (result == TRUE)
+        {
+            i_read_slot(backend, ctx, stanza, upload);
+        }
+        else
+        {
+            xmpp_stanza_t *error = xmpp_stanza_get_child_by_name(stanza, "error");
+            const bool_t large = error != NULL
+                                         && xmpp_stanza_get_child_by_name(error, "file-too-large") != NULL
+                                     ? TRUE : FALSE;
+
+            i_upload_failed(backend, upload, large == TRUE
+                                                 ? "The file is too large for your XMPP server."
+                                                 : "Your XMPP server refused the file.");
+        }
+        break;
+    }
+    return TRUE;
+}
+
+static void i_ask_slot(XmppBackend *backend, XmppUpload *upload)
+{
+    xmpp_ctx_t *ctx = backend->ctx;
+    xmpp_stanza_t *iq;
+    xmpp_stanza_t *request;
+    char_t size[32];
+
+    backend->upload_number += 1;
+    bstd_sprintf(upload->slot, sizeof(upload->slot), "%sslot-%u", CAL_UPLOAD_ID, backend->upload_number);
+    bstd_sprintf(size, sizeof(size), "%.0f", (double)upload->size);
+    iq = xmpp_iq_new(ctx, "get", upload->slot);
+    request = xmpp_stanza_new(ctx);
+    if (iq != NULL && request != NULL)
+    {
+        xmpp_stanza_set_to(iq, backend->service);
+        xmpp_stanza_set_name(request, "request");
+        xmpp_stanza_set_ns(request, CAL_XMPP_UPLOAD);
+        xmpp_stanza_set_attribute(request, "filename", i_path_name(upload->path));
+        xmpp_stanza_set_attribute(request, "size", size);
+        xmpp_stanza_set_attribute(request, "content-type", i_content_type(upload->path));
+        xmpp_stanza_add_child(iq, request);
+        upload->waited = 0;
+        i_set_upload_state(backend, upload, ekUPLOAD_ASKED);
+        xmpp_send(backend->conn, iq);
+    }
+    if (request != NULL)
+        xmpp_stanza_release(request);
+    if (iq != NULL)
+        xmpp_stanza_release(iq);
+}
+
+static void i_send_file_message(XmppBackend *backend, const XmppUpload *upload)
+{
+    xmpp_ctx_t *ctx = backend->ctx;
+    xmpp_stanza_t *message = xmpp_message_new(ctx, "chat", upload->jid, upload->id);
+    xmpp_stanza_t *extra = xmpp_stanza_new(ctx);
+
+    if (message != NULL && extra != NULL)
+    {
+        xmpp_stanza_t *url;
+
+        xmpp_message_set_body(message, upload->get);
+        xmpp_stanza_set_name(extra, "x");
+        xmpp_stanza_set_ns(extra, "jabber:x:oob");
+        url = xmpp_stanza_new(ctx);
+        if (url != NULL)
+        {
+            xmpp_stanza_t *text = xmpp_stanza_new(ctx);
+
+            xmpp_stanza_set_name(url, "url");
+            if (text != NULL)
+            {
+                xmpp_stanza_set_text(text, upload->get);
+                xmpp_stanza_add_child(url, text);
+                xmpp_stanza_release(text);
+            }
+            xmpp_stanza_add_child(extra, url);
+            xmpp_stanza_release(url);
+        }
+        xmpp_stanza_add_child(message, extra);
+        i_want_receipt(ctx, message);
+        xmpp_send(backend->conn, message);
+    }
+    if (extra != NULL)
+        xmpp_stanza_release(extra);
+    if (message != NULL)
+        xmpp_stanza_release(message);
+    if (upload->caption != NULL && upload->caption[0] != '\0')
+    {
+        message = xmpp_message_new(ctx, "chat", upload->jid, NULL);
+        if (message != NULL)
+        {
+            xmpp_message_set_body(message, upload->caption);
+            xmpp_send(backend->conn, message);
+            xmpp_stanza_release(message);
+        }
+    }
+}
+
+static void i_start_upload(XmppBackend *backend, XmppUpload *upload)
+{
+    upload->backend = backend;
+    i_set_upload_state(backend, upload, ekUPLOAD_RUNNING);
+    backend->upload_thread = bthread_create(i_upload_main, upload, XmppUpload);
+    if (backend->upload_thread == NULL)
+        i_upload_failed(backend, upload, "The file could not be sent.");
+}
+
+static int i_upload_handler(xmpp_ctx_t *ctx, void *userdata)
+{
+    XmppBackend *backend = (XmppBackend *)userdata;
+    uint32_t i;
+
+    unref(ctx);
+    for (i = 0; i < CAL_XMPP_UPLOADS; i += 1)
+    {
+        XmppUpload *upload = &backend->uploads[i];
+        xmpp_upload_state_t state;
+        uint32_t percent;
+        bool_t connected;
+
+        bmutex_lock(backend->mutex);
+        state = upload->state;
+        percent = upload->percent;
+        connected = backend->connected;
+        bmutex_unlock(backend->mutex);
+
+        if (state == ekUPLOAD_FREE)
+            continue;
+        if (state == ekUPLOAD_DONE || state == ekUPLOAD_BROKEN)
+            i_upload_join(backend);
+        if (state == ekUPLOAD_BROKEN)
+        {
+            i_upload_failed(backend, upload, upload->error);
+        }
+        else if (connected == FALSE && state != ekUPLOAD_RUNNING)
+        {
+            i_upload_failed(backend, upload, "The file was not sent, because the connection was lost.");
+        }
+        else if (state == ekUPLOAD_NEW)
+        {
+            upload->waited += 1;
+            if (backend->service[0] == '\0')
+            {
+                if (upload->waited > CAL_UPLOAD_TICKS(10))
+                    i_upload_failed(backend, upload, "Your XMPP server does not offer sending files.");
+            }
+            else if (backend->service_limit > 0 && upload->size > backend->service_limit)
+            {
+                char_t text[128];
+
+                bstd_sprintf(text, sizeof(text), "The file is too large. Your XMPP server allows %.1f MB.",
+                             (double)backend->service_limit / 1048576.0);
+                i_upload_failed(backend, upload, text);
+            }
+            else
+            {
+                i_ask_slot(backend, upload);
+            }
+        }
+        else if (state == ekUPLOAD_ASKED)
+        {
+            upload->waited += 1;
+            if (upload->waited > CAL_UPLOAD_TICKS(30))
+                i_upload_failed(backend, upload, "Your XMPP server did not answer.");
+        }
+        else if (state == ekUPLOAD_READY)
+        {
+            if (backend->upload_thread == NULL)
+                i_start_upload(backend, upload);
+        }
+        else if (state == ekUPLOAD_RUNNING)
+        {
+            if (percent > 99)
+                percent = 99;
+            if (percent > upload->shown)
+            {
+                upload->shown = percent;
+                i_upload_event(backend, upload, ekCAL_XMPP_EVENT_PROGRESS, "");
+            }
+        }
+        else
+        {
+            i_send_file_message(backend, upload);
+            i_upload_event(backend, upload, ekCAL_XMPP_EVENT_FILE_SENT, "");
+            i_upload_free(backend, upload);
+        }
+    }
+    return 1;
+}
+
+static void i_stop_uploads(XmppBackend *backend)
+{
+    uint32_t i;
+
+    bmutex_lock(backend->mutex);
+    backend->connected = FALSE;
+    backend->upload_stop = TRUE;
+    bmutex_unlock(backend->mutex);
+    i_upload_join(backend);
+    for (i = 0; i < CAL_XMPP_UPLOADS; i += 1)
+    {
+        if (backend->uploads[i].state != ekUPLOAD_FREE)
+            i_upload_failed(backend, &backend->uploads[i],
+                            "The file was not sent, because the connection was closed.");
+    }
+}
+
 static int i_iq_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata);
 static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata);
 static int i_presence_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata);
@@ -423,7 +1054,6 @@ static void i_conn_handler(xmpp_conn_t *conn, xmpp_conn_event_t event,
 {
     XmppBackend *backend = (XmppBackend *)userdata;
 
-    unref(conn);
     unref(error);
     unref(stream_error);
 
@@ -444,6 +1074,7 @@ static void i_conn_handler(xmpp_conn_t *conn, xmpp_conn_event_t event,
         i_connection_event(backend, "XMPP connected");
         i_send_presence(backend, status, status_text);
         i_request_roster(backend);
+        i_find_upload_service(backend, conn);
     }
     else if (event == XMPP_CONN_FAIL)
     {
@@ -607,6 +1238,8 @@ static int i_iq_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata
     xmpp_stanza_t *item;
     const char_t *xmlns;
 
+    if (i_upload_iq(backend, conn, stanza) == TRUE)
+        return 1;
     if (type != NULL && strcmp(type, "error") == 0)
     {
         const char_t *id = xmpp_stanza_get_id(stanza);
@@ -739,6 +1372,37 @@ static char_t *i_message_text(xmpp_ctx_t *ctx, xmpp_stanza_t *stanza)
     return NULL;
 }
 
+static bool_t i_read_receipt(XmppBackend *backend, xmpp_ctx_t *ctx, xmpp_stanza_t *stanza,
+                             const char_t *from)
+{
+    static const char_t *spaces[] = {CAL_XMPP_MARKERS, CAL_XMPP_RECEIPTS};
+    uint32_t i;
+
+    for (i = 0; i < 2; i += 1)
+    {
+        xmpp_stanza_t *child = xmpp_stanza_get_child_by_ns(stanza, spaces[i]);
+        const char_t *name = child != NULL ? xmpp_stanza_get_name(child) : NULL;
+        const char_t *id = child != NULL ? xmpp_stanza_get_attribute(child, "id") : NULL;
+        const bool_t read = name != NULL && strcmp(name, "displayed") == 0 ? TRUE : FALSE;
+        CalXmppEvent event;
+        char_t *bare;
+
+        if (name == NULL || id == NULL || (read == FALSE && strcmp(name, "received") != 0))
+            continue;
+        memset(&event, 0, sizeof(event));
+        event.type = ekCAL_XMPP_EVENT_RECEIPT;
+        event.progress = read == TRUE ? PHIRAP_RECEIPT_READ : PHIRAP_RECEIPT_DELIVERED;
+        bstd_sprintf(event.id, sizeof(event.id), "%s", id);
+        bare = xmpp_jid_bare(ctx, from);
+        bstd_sprintf(event.jid, sizeof(event.jid), "%s", bare != NULL ? bare : from);
+        if (bare != NULL)
+            xmpp_free(ctx, bare);
+        i_push_event(backend, &event);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
@@ -751,6 +1415,9 @@ static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *use
     if (from == NULL)
         return 1;
     if (type != NULL && strcmp(type, "error") == 0)
+        return 1;
+
+    if (i_read_receipt(backend, ctx, stanza, from) == TRUE)
         return 1;
 
     memset(&event, 0, sizeof(event));
@@ -912,6 +1579,7 @@ static uint32_t i_thread_main(XmppBackend *backend)
 
     xmpp_global_timed_handler_add(ctx, i_out_handler, 500, backend);
     xmpp_global_timed_handler_add(ctx, i_stop_handler, 500, backend);
+    xmpp_global_timed_handler_add(ctx, i_upload_handler, CAL_UPLOAD_TICK, backend);
 
     bmutex_lock(backend->mutex);
     backend->ctx = ctx;
@@ -920,6 +1588,7 @@ static uint32_t i_thread_main(XmppBackend *backend)
 
     xmpp_connect_client(conn, server[0] != '\0' ? server : NULL, 0, i_conn_handler, backend);
     xmpp_run(ctx);
+    i_stop_uploads(backend);
 
     bmutex_lock(backend->mutex);
     backend->ctx = NULL;
@@ -972,6 +1641,7 @@ bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *p
     bstd_sprintf(backend->server, sizeof(backend->server), "%s",
                  server != NULL ? server : "");
     backend->connected = FALSE;
+    backend->upload_stop = FALSE;
     backend->running = TRUE;
     bmutex_unlock(backend->mutex);
     i_clear_queues(backend);
@@ -1113,7 +1783,7 @@ bool_t cal_xmpp_is_connected(const XmppBackend *backend)
 #endif
 }
 
-bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *text)
+bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *id, const char_t *text)
 {
     CalXmppOut item;
 
@@ -1124,6 +1794,7 @@ bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *text
 
     memset(&item, 0, sizeof(item));
     item.type = ekCAL_XMPP_OUT_MESSAGE;
+    bstd_sprintf(item.name, sizeof(item.name), "%s", id);
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", jid);
     item.body = cal_text_copy(text);
     if (item.body == NULL)
@@ -1132,6 +1803,54 @@ bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *text
         return TRUE;
     cal_text_free(&item.body);
     return FALSE;
+}
+
+bool_t cal_xmpp_can_send_files(void)
+{
+    return cal_xmpp_available() == TRUE && cal_upload_available() != 0 ? TRUE : FALSE;
+}
+
+bool_t cal_xmpp_send_file(XmppBackend *backend, const char_t *jid, const char_t *id, const char_t *path,
+                          const uint64_t size, const char_t *caption)
+{
+#if PHIRAP_HAVE_XMPP
+    uint32_t i;
+    bool_t added = FALSE;
+
+    if (backend == NULL || jid == NULL || jid[0] == '\0' || cal_xmpp_can_send_files() == FALSE
+        || cal_xmpp_is_connected(backend) == FALSE)
+        return FALSE;
+    bmutex_lock(backend->mutex);
+    for (i = 0; i < CAL_XMPP_UPLOADS && added == FALSE; i += 1)
+    {
+        XmppUpload *upload = &backend->uploads[i];
+
+        if (upload->state != ekUPLOAD_FREE)
+            continue;
+        upload->path = cal_text_copy(path);
+        upload->caption = cal_text_copy(caption);
+        if (upload->path == NULL)
+        {
+            cal_text_free(&upload->caption);
+            break;
+        }
+        bstd_sprintf(upload->jid, sizeof(upload->jid), "%s", jid);
+        bstd_sprintf(upload->id, sizeof(upload->id), "%s", id);
+        upload->size = size;
+        upload->state = ekUPLOAD_NEW;
+        added = TRUE;
+    }
+    bmutex_unlock(backend->mutex);
+    return added;
+#else
+    unref(backend);
+    unref(jid);
+    unref(id);
+    unref(path);
+    unref(size);
+    unref(caption);
+    return FALSE;
+#endif
 }
 
 bool_t cal_xmpp_writing(XmppBackend *backend, const char_t *jid, const bool_t writing)

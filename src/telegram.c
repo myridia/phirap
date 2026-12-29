@@ -915,8 +915,32 @@ static void i_process_file(TelegramBackend *backend, const char_t *json)
         i_photo_file(backend, extra + 6, json);
 }
 
+static void i_read_event(TelegramBackend *backend, const char_t *chat, const char_t *last)
+{
+    CalTelegramEvent event;
+
+    if (last[0] == '\0' || strcmp(last, "0") == 0)
+        return;
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_TG_EVENT_READ;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", chat);
+    bstd_sprintf(event.text, sizeof(event.text), "%s", last);
+    i_push_event(backend, &event);
+}
+
+static void i_process_read(TelegramBackend *backend, const char_t *json)
+{
+    char_t chat[128];
+    char_t last[32];
+
+    if (i_json_string(json, "chat_id", chat, sizeof(chat)) == TRUE
+        && i_json_string(json, "last_read_outbox_message_id", last, sizeof(last)) == TRUE)
+        i_read_event(backend, chat, last);
+}
+
 static void i_process_chat(TelegramBackend *backend, struct TdJson *client, const char_t *json)
 {
+    char_t last[32];
     const char_t *chat;
     char_t id[128];
     char_t title[64];
@@ -939,6 +963,8 @@ static void i_process_chat(TelegramBackend *backend, struct TdJson *client, cons
     bstd_sprintf(event.name, sizeof(event.name), "%s", name);
     bstd_sprintf(event.jid, sizeof(event.jid), "%s", id);
     i_push_event(backend, &event);
+    if (i_json_string(chat, "last_read_outbox_message_id", last, sizeof(last)) == TRUE)
+        i_read_event(backend, id, last);
     i_process_photo(backend, client, id, chat);
 }
 
@@ -2149,6 +2175,8 @@ static void i_process_response(TelegramBackend *backend, struct TdJson *client,
         if (i_process_writer(backend, json) == FALSE)
             i_process_seen(backend, json, "id");
     }
+    else if (strcmp(type, "updateChatReadOutbox") == 0)
+        i_process_read(backend, json);
     else if (strcmp(type, "updateChatAction") == 0)
         i_process_action(backend, client, json);
     else if (strcmp(type, "updateUserStatus") == 0)

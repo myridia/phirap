@@ -3,6 +3,18 @@
 !ask.d/
 build/
 dist/
+
+# Debian build output
+make_deb/*.deb
+make_deb/*.buildinfo
+make_deb/*.changes
+make_deb/src/out/
+make_deb/src/debian/.debhelper/
+make_deb/src/debian/debhelper-build-stamp
+make_deb/src/debian/files
+make_deb/src/debian/phirap/
+make_deb/src/debian/phirap.substvars
+
 # Object files
 *.o
 *.ko

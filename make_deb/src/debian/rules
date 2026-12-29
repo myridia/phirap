@@ -1,0 +1,36 @@
+#!/usr/bin/make -f
+
+APP = debian/phirap/usr/lib/phirap
+RUN = env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+
+override_dh_auto_configure:
+	$(RUN) cmake -S ../.. -B out -DCMAKE_BUILD_TYPE=Release -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
+
+override_dh_auto_build:
+	$(RUN) cmake --build out -j 4
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -d $(APP)
+	install -m 755 out/Release/bin/phirap out/Release/bin/phirap-whatsapp $(APP)/
+	tdjson=$$(ldd out/Release/bin/phirap | awk '$$1 ~ /^libtdjson[.]so/ && $$3 ~ /^[/]/ { print $$3 }'); \
+	test -n "$$tdjson" && install -m 644 "$$tdjson" $(APP)/
+	patchelf --set-rpath '$$ORIGIN' $(APP)/phirap
+	install -D -m 644 debian/phirap.desktop debian/phirap/usr/share/applications/phirap.desktop
+	install -D -m 644 ../../phirap.svg debian/phirap/usr/share/icons/hicolor/scalable/apps/phirap.svg
+
+override_dh_dwz:
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
+
+override_dh_makeshlibs:
+
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(APP) -- --ignore-missing-info
