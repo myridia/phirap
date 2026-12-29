@@ -27,7 +27,7 @@ permissions:
 jobs:
   build:
     if: github.repository_owner == 'myridia'
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Dependencies
         run: brew install pkgconf openssl@3 expat libstrophe libotr tdlib webp dylibbundler
