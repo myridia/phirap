@@ -44,7 +44,8 @@ static void i_read_boxes(const byte_t *data, const size_t size, uint32_t *second
             if (scale > 0)
                 *seconds = duration / scale;
         }
-        else if (memcmp(type, "tkhd", 4) == 0 && length >= 8 + 96)
+        else if (memcmp(type, "tkhd", 4) == 0 && length >= 8 + 84
+                 && (body[0] != 1 || length >= 8 + 96))
         {
             const byte_t *matrix = body + (body[0] == 1 ? 52 : 40);
             uint32_t w = i_number(matrix + 36) >> 16;
