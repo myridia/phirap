@@ -20,7 +20,11 @@ typedef enum _cal_xmpp_event_type_t
     ekCAL_XMPP_EVENT_MESSAGE,
     ekCAL_XMPP_EVENT_CONNECTION,
     ekCAL_XMPP_EVENT_PHOTO,
-    ekCAL_XMPP_EVENT_TYPING
+    ekCAL_XMPP_EVENT_TYPING,
+    ekCAL_XMPP_EVENT_RECEIPT,
+    ekCAL_XMPP_EVENT_PROGRESS,
+    ekCAL_XMPP_EVENT_FILE_SENT,
+    ekCAL_XMPP_EVENT_FILE_FAILED
 } cal_xmpp_event_type_t;
 
 typedef enum _cal_xmpp_out_type_t
@@ -43,6 +47,8 @@ typedef struct _cal_xmpp_event_t
     char_t name[64];
     char_t jid[128];
     char_t text[256];
+    char_t id[32];
+    uint32_t progress;
     char_t *body;
     cal_status_t status;
 } CalXmppEvent;
@@ -64,7 +70,10 @@ bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *p
 bool_t cal_xmpp_test_connection(const char_t *jid, const char_t *password, const char_t *server);
 bool_t cal_xmpp_is_connected(const XmppBackend *backend);
 bool_t cal_xmpp_pop_event(XmppBackend *backend, CalXmppEvent *event);
-bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *text);
+bool_t cal_xmpp_send(XmppBackend *backend, const char_t *jid, const char_t *id, const char_t *text);
+bool_t cal_xmpp_can_send_files(void);
+bool_t cal_xmpp_send_file(XmppBackend *backend, const char_t *jid, const char_t *id, const char_t *path,
+                          const uint64_t size, const char_t *caption);
 bool_t cal_xmpp_writing(XmppBackend *backend, const char_t *jid, const bool_t writing);
 bool_t cal_xmpp_set_status(XmppBackend *backend, const cal_status_t status, const char_t *text);
 bool_t cal_xmpp_add_buddy(XmppBackend *backend, const char_t *jid, const char_t *name);

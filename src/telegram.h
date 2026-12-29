@@ -26,6 +26,7 @@ typedef enum _cal_tg_event_type_t
     ekCAL_TG_EVENT_LAST,
     ekCAL_TG_EVENT_TYPING,
     ekCAL_TG_EVENT_SENT,
+    ekCAL_TG_EVENT_READ,
     ekCAL_TG_EVENT_REVOKED,
     ekCAL_TG_EVENT_REVOKE_FAILED
 } cal_tg_event_type_t;

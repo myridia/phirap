@@ -110,6 +110,8 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - Text in a chat can be marked with the mouse, also over several messages, and copied with Ctrl+C (Cmd+C on macOS) or a right-click. Copies of several messages have the time and name in front of each. Ctrl+A or **Mark Whole Chat** marks everything
 - **Delete Message...** in the right-click menu removes a message from Phirap, after a question; with several messages marked, **Delete Marked Messages...** or the Delete key removes them together. Only the copy in Phirap goes away: the other person and the phone keep theirs, and pictures and files stay on the disk
 - **Delete for Everyone...** (Telegram and WhatsApp) also removes an own message on the phone and for the other person. WhatsApp allows it for about two days and shows that a message was deleted. It works for messages sent since this was added
+- **XMPP** chats send photos and files with **📎 Attach** too, when the XMPP server offers it (HTTP File Upload, XEP-0363). The server sets the size limit. The file lies on that server without end-to-end encryption, and the contact gets a link to it; many programs show a linked photo directly in the chat. Photos up to 10 MB are turned upright, reduced to 2560 pixels and sent without place and camera data; PNG pictures up to 1 MB and larger files go out unchanged
+- Check marks on your own messages: ✓ sent, ✓✓ delivered, ✓✓ in green read, as far as the network and the other person's settings tell it. Telegram knows only sent and read; WhatsApp groups show at most delivered; in XMPP the other program must support it
 - Menu at the top of every chat window: **Conversation** (send a file, emotions, save the whole conversation as a text file, delete it, close), **Edit** (copy, paste, mark, delete marked messages) and **Options** (bubbles, log, settings)
 - The message box shows two lines and scrolls when the text is longer. Enter sends, and on Linux Shift+Enter starts a new line; empty lines before and after the text are left out
 - "Anna is writing..." above the message box, also while a voice message is recorded; in groups with the name of the writer. **Settings → Show others when I am writing** sends the same to others; it is off at first
@@ -124,6 +126,7 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - `src/main.c` — `osmain_sync` entry point
 - `src/gui.c` / `src/gui.h` — NAppGUI windows, buddy list, conversations, menus and dialogs
 - `src/backend.c` / `src/backend.h` — messenger model and text state persistence
+- `src/upload.c` / `src/upload.h` — HTTPS upload with libcurl, for files in XMPP chats
 - `src/xmpp.c` / `src/xmpp.h` — libstrophe backend and worker-thread event queue
 - `src/telegram.c` / `src/telegram.h` — TDLib JSON backend and worker-thread event queue
 - `src/res/` — application icons

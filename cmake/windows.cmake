@@ -27,6 +27,14 @@ function(phirap_platform_target target)
     message(STATUS "WebP pictures: disabled (libwebp not found)")
   endif()
 
+  find_package(CURL CONFIG QUIET)
+  if(TARGET CURL::libcurl)
+    target_link_libraries(${target} CURL::libcurl)
+    phirap_curl_enabled(${target})
+  else()
+    message(STATUS "Sending files over XMPP: disabled (libcurl not found)")
+  endif()
+
   if(PHIRAP_XMPP_TARGET)
     set(certificates "${CMAKE_BINARY_DIR}/cacert.pem")
     file(DOWNLOAD "https://curl.se/ca/cacert-2026-12-03.pem" "${certificates}"
