@@ -9,7 +9,7 @@ RUN = env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS
 override_dh_auto_clean:
 
 override_dh_auto_configure:
-	$(RUN) cmake -S ../.. -B out -DCMAKE_BUILD_TYPE=Release -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
+	$(RUN) cmake -S ../.. -B out -DCMAKE_BUILD_TYPE=Release -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_OTR=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
 
 override_dh_auto_build:
 	$(RUN) cmake --build out -j 4

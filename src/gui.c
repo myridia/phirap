@@ -1752,6 +1752,12 @@ static void i_OnListExit(App *app, Event *e)
     unref(e);
 }
 
+static const char_t *i_otr_label(const cal_otr_state_t state)
+{
+    return state == ekCAL_OTR_ON ? "🔒 Encrypted - "
+           : state == ekCAL_OTR_ENDED ? "⚠ Encryption ended - " : "";
+}
+
 static void i_OnChatHeader(Chat *chat, Event *e)
 {
     const EvDraw *p = event_params(e, EvDraw);
@@ -1762,7 +1768,8 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
     const Image *photo;
     cal_status_t status;
-    char_t line[192];
+    const cal_otr_state_t otr = cal_backend_otr_state(app->backend, index);
+    char_t line[256];
     char_t *line_end;
     S2Df size;
 
@@ -1787,9 +1794,10 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     }
 
     if (buddy->status_text[0] != '\0')
-        bstd_sprintf(line, sizeof(line), "%s - %s", i_status_name(status), buddy->status_text);
+        bstd_sprintf(line, sizeof(line), "%s%s - %s", i_otr_label(otr), i_status_name(status),
+                     buddy->status_text);
     else
-        bstd_sprintf(line, sizeof(line), "%s", i_status_name(status));
+        bstd_sprintf(line, sizeof(line), "%s%s", i_otr_label(otr), i_status_name(status));
     line_end = strpbrk(line, "\r\n");
     if (line_end != NULL)
         *line_end = '\0';
@@ -1802,7 +1810,12 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
               size.height * 0.32f);
     draw_font(p->ctx, app->list_small);
-    draw_text_color(p->ctx, i_soft_color());
+    if (otr == ekCAL_OTR_ON)
+        draw_text_color(p->ctx, gui_alt_color(color_rgb(20, 125, 60), color_rgb(100, 210, 135)));
+    else if (otr == ekCAL_OTR_ENDED)
+        draw_text_color(p->ctx, gui_alt_color(color_rgb(185, 40, 30), color_rgb(250, 130, 115)));
+    else
+        draw_text_color(p->ctx, i_soft_color());
     draw_text(p->ctx, line, text_x, size.height * 0.72f);
 }
 
@@ -4016,6 +4029,12 @@ static void i_offer_file(Chat *chat, const char_t *path)
     char_t *caption;
     CalFile file;
 
+    if (cal_backend_otr_state(chat->app->backend, i_chat_index(chat->app, chat)) != ekCAL_OTR_OFF)
+    {
+        i_show_notice(chat, "Files cannot be sent in an encrypted conversation: OTR encrypts only text, "
+                            "and the file would be readable on the server.");
+        return;
+    }
     if (bfile_lstat(path, &type, &size, NULL, NULL) == FALSE || type == ekDIRECTORY || size == 0)
     {
         i_show_notice(chat, "This cannot be sent. Choose a file that is not empty; "
@@ -4199,6 +4218,10 @@ static void i_OnChatSend(Chat *chat, Event *e)
                 i_set_status(chat->app, "Not sent: this account is not connected.");
             else if (cal_backend_buddy_status(chat->app->backend, index) == ekCAL_OFFLINE)
                 i_set_status(chat->app, "Not sent: this buddy is offline.");
+            else if (cal_backend_otr_state(chat->app->backend, index) == ekCAL_OTR_ENDED)
+                i_show_notice(chat, "Not sent: the contact has ended the encryption.\n\n"
+                                    "Choose Encrypt Again or Continue Without Encryption "
+                                    "in the Conversation menu, then send the message again.");
             else
                 i_set_status(chat->app, "Message could not be sent.");
         }
@@ -7324,6 +7347,26 @@ static void i_OnBarSettings(App *app, Event *e)
     unref(e);
 }
 
+static void i_restart_otr(Chat *chat, const bool_t encrypted)
+{
+    if (cal_backend_otr_restart(chat->app->backend, i_chat_index(chat->app, chat), encrypted) == FALSE)
+        i_set_status(chat->app, "This account is not connected.");
+    else if (encrypted == TRUE)
+        i_set_status(chat->app, "Asking the contact to encrypt again...");
+}
+
+static void i_OnBarEncrypt(Chat *chat, Event *e)
+{
+    i_restart_otr(chat, TRUE);
+    unref(e);
+}
+
+static void i_OnBarUnencrypted(Chat *chat, Event *e)
+{
+    i_restart_otr(chat, FALSE);
+    unref(e);
+}
+
 static MenuItem *i_bar_item(Menu *menu, const char_t *text, Listener *function)
 {
     MenuItem *item = menuitem_create();
@@ -7343,6 +7386,13 @@ static void i_bar_fill(Chat *chat, const uint32_t menu)
 
     if (menu == 0)
     {
+        if (cal_backend_otr_state(app->backend, i_chat_index(app, chat)) == ekCAL_OTR_ENDED)
+        {
+            i_bar_item(chat->menu, "Encrypt Again", listener(chat, i_OnBarEncrypt, Chat));
+            i_bar_item(chat->menu, "Continue Without Encryption",
+                       listener(chat, i_OnBarUnencrypted, Chat));
+            menu_add_item(chat->menu, menuitem_separator());
+        }
         if (cal_backend_can_send_photo(app->backend, i_chat_index(app, chat)) == TRUE)
             i_bar_item(chat->menu, "Send File...", listener(chat, i_OnChatPhoto, Chat));
         i_bar_item(chat->menu, "Insert Emotion...", listener(chat, i_OnChatEmotion, Chat));

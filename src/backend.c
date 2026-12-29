@@ -565,6 +565,16 @@ static void i_poll_xmpp_events(Backend *backend, Session *session)
         {
             i_set_receipt(backend, session, event.jid, event.id, event.progress);
         }
+        else if (event.type == ekCAL_XMPP_EVENT_OTR)
+        {
+            const uint32_t index = i_find_buddy(backend, session->id, event.jid);
+            CalMessage *message = i_find_message(backend, index, event.id);
+
+            if (message != NULL)
+                message->receipt = 0;
+            if (index < PHIRAP_MAX_BUDDIES)
+                i_push_event(backend, session, index, ekCAL_EVENT_MESSAGE, event.text);
+        }
         else if (event.type == ekCAL_XMPP_EVENT_CONNECTION)
         {
             i_connection_changed(backend, session, event.text);
@@ -1111,6 +1121,17 @@ static bool_t i_config_path(char_t *out, const uint32_t size)
     bstd_sprintf(out, size, "%s/state-xmpp.txt", dir);
 #endif
     return TRUE;
+}
+
+static void i_otr_folder(char_t *out, const uint32_t size)
+{
+    char_t dir[1024];
+
+    out[0] = '\0';
+    if (i_config_dir(dir, sizeof(dir)) == FALSE)
+        return;
+    bstd_sprintf(out, size, "%s/otr", dir);
+    CAL_CREATE_DIR(out);
 }
 
 static bool_t i_account_path(char_t *out, const uint32_t size)
@@ -2355,6 +2376,9 @@ static bool_t i_session_connect(const Backend *backend, Session *session)
     }
     else
     {
+        char_t otr_folder[1100];
+
+        i_otr_folder(otr_folder, sizeof(otr_folder));
         if (cal_xmpp_available() == FALSE)
             return i_session_fail(session, "XMPP support is not available in this build");
         if (account->password[0] == '\0')
@@ -2363,7 +2387,7 @@ static bool_t i_session_connect(const Backend *backend, Session *session)
             session->xmpp = cal_xmpp_create();
         cal_xmpp_set_status(session->xmpp, backend->status, backend->status_text);
         if (cal_xmpp_connect(session->xmpp, account->jid, account->password,
-                             account->server) == FALSE)
+                             account->server, otr_folder) == FALSE)
             return i_session_fail(session, "XMPP connection could not start");
     }
 
@@ -2721,7 +2745,8 @@ bool_t cal_backend_send(Backend *backend, const uint32_t index, const char_t *te
         if (cal_whatsapp_send(session->whatsapp, buddy->handle, id, text) == FALSE)
             return FALSE;
     }
-    else if (cal_xmpp_send(session->xmpp, buddy->handle, id, text) == FALSE)
+    else if (cal_xmpp_otr_state(session->xmpp, buddy->handle) == ekCAL_OTR_ENDED
+             || cal_xmpp_send(session->xmpp, buddy->handle, id, text) == FALSE)
     {
         return FALSE;
     }
@@ -2796,6 +2821,24 @@ void cal_backend_attend(Backend *backend, const uint32_t index)
         if (handle[0] != '\0')
             cal_whatsapp_want_avatar(session->whatsapp, handle);
     }
+}
+
+cal_otr_state_t cal_backend_otr_state(const Backend *backend, const uint32_t index)
+{
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+    const Session *session = buddy != NULL ? i_session(backend, buddy->account) : NULL;
+
+    return session != NULL && session->xmpp != NULL ? cal_xmpp_otr_state(session->xmpp, buddy->handle)
+                                                    : ekCAL_OTR_OFF;
+}
+
+bool_t cal_backend_otr_restart(Backend *backend, const uint32_t index, const bool_t encrypted)
+{
+    const CalBuddy *buddy = cal_backend_buddy(backend, index);
+    const Session *session = buddy != NULL ? i_session(backend, buddy->account) : NULL;
+
+    return session != NULL && session->xmpp != NULL
+               ? cal_xmpp_otr_restart(session->xmpp, buddy->handle, encrypted) : FALSE;
 }
 
 bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index)

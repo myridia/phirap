@@ -4,7 +4,7 @@ set(DEPLOYMENT_TARGET_OSX "14.0" CACHE STRING "Oldest macOS version")
 
 find_program(PHIRAP_BREW NAMES brew PATHS /opt/homebrew/bin /usr/local/bin)
 if(PHIRAP_BREW)
-  foreach(formula openssl@3 expat zlib libstrophe tdlib webp)
+  foreach(formula openssl@3 expat zlib libstrophe libotr libgcrypt libgpg-error tdlib webp)
     execute_process(
       COMMAND "${PHIRAP_BREW}" --prefix ${formula}
       OUTPUT_VARIABLE folder

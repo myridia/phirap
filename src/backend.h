@@ -3,6 +3,8 @@
 
 #include <nappgui.h>
 
+#include "otr.h"
+
 #define PHIRAP_MAX_TEXT 512
 #define PHIRAP_PROGRESS_FAILED 255
 #define PHIRAP_RECEIPT_SENT 1
@@ -188,6 +190,8 @@ uint32_t cal_backend_buddy_account(const Backend *backend, uint32_t index);
 bool_t cal_backend_add_buddy(Backend *backend, uint32_t account, const char_t *name,
                              const char_t *handle);
 bool_t cal_backend_send(Backend *backend, uint32_t buddy, const char_t *text);
+cal_otr_state_t cal_backend_otr_state(const Backend *backend, const uint32_t index);
+bool_t cal_backend_otr_restart(Backend *backend, const uint32_t index, const bool_t encrypted);
 bool_t cal_backend_can_send_photo(const Backend *backend, const uint32_t index);
 bool_t cal_backend_send_photo(Backend *backend, const uint32_t index, const char_t *path,
                               const uint32_t width, const uint32_t height, const char_t *caption);

@@ -25,8 +25,8 @@ XMPP, Telegram and WhatsApp are optional: when a library or Go is missing, Phira
 
 | Option | Meaning |
 |---|---|
-| `-DPHIRAP_ENABLE_XMPP=OFF`, `..._TELEGRAM=OFF`, `..._WHATSAPP=OFF` | Leave this part out |
-| `-DPHIRAP_REQUIRE_XMPP=ON`, `..._TELEGRAM=ON`, `..._WHATSAPP=ON` | Stop with an error when this part cannot be built |
+| `-DPHIRAP_ENABLE_XMPP=OFF`, `..._OTR=OFF`, `..._TELEGRAM=OFF`, `..._WHATSAPP=OFF` | Leave this part out |
+| `-DPHIRAP_REQUIRE_XMPP=ON`, `..._OTR=ON`, `..._TELEGRAM=ON`, `..._WHATSAPP=ON` | Stop with an error when this part cannot be built |
 | `NAPPGUI_DIR=/path/to/nappgui` (environment) | NAppGUI is in another folder |
 
 The setup tasks keep the sources of NAppGUI and TDLib in `~/.cache/phirap/`, outside this folder.
@@ -35,10 +35,10 @@ The setup tasks keep the sources of NAppGUI and TDLib in `~/.cache/phirap/`, out
 
 ```bash
 # Debian/Ubuntu
-sudo apt install build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev golang-go
+sudo apt install build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libotr5-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev golang-go
 
 # Fedora
-sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel golang
+sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel libotr-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel golang
 ```
 
 - NAppGUI goes to `/usr/local/nappgui` (task **3**)
@@ -51,7 +51,7 @@ sudo dnf install gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-
 ### macOS
 
 ```bash
-brew install cmake git pkgconf openssl@3 expat libstrophe tdlib webp go
+brew install cmake git pkgconf openssl@3 expat libstrophe libotr tdlib webp go
 ```
 
 - Xcode is needed too, and NAppGUI goes to `/usr/local/nappgui` (task **2**)
@@ -76,7 +76,7 @@ export VCPKG_INSTALLATION_ROOT=C:/vcpkg
 - Result: `build/Release/bin/phirap.exe`
 - Release: `phirap-windows-x64.zip`. Unpack the whole folder and start `phirap.exe`; the files belong together
 - The program is not signed, so Windows may warn at the first start: **More info → Run anyway**
-- Not on Windows yet: spell checking, dropping files into a chat, the icon near the clock and the theme setting
+- Not on Windows yet: OTR encryption, spell checking, dropping files into a chat, the icon near the clock and the theme setting
 
 ### WhatsApp
 
@@ -113,6 +113,7 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - **Delete Message...** in the right-click menu removes a message from Phirap, after a question; with several messages marked, **Delete Marked Messages...** or the Delete key removes them together. Only the copy in Phirap goes away: the other person and the phone keep theirs, and pictures and files stay on the disk
 - **Delete for Everyone...** (Telegram and WhatsApp) also removes an own message on the phone and for the other person. WhatsApp allows it for about two days and shows that a message was deleted. It works for messages sent since this was added
 - **XMPP** chats send photos and files with **📎 Attach** too, when the XMPP server offers it (HTTP File Upload, XEP-0363). The server sets the size limit. The file lies on that server without end-to-end encryption, and the contact gets a link to it; many programs show a linked photo directly in the chat. Photos up to 10 MB are turned upright, reduced to 2560 pixels and sent without place and camera data; PNG pictures up to 1 MB and larger files go out unchanged
+- **XMPP** chats are encrypted end to end with OTR, like with Pidgin's OTR plugin, as soon as the other person's program supports it too. This happens by itself: the first message still goes out readable and carries an invisible offer. While the chat is encrypted, its header shows **🔒 Encrypted** in green. Contacts without OTR notice nothing. Keys are accepted without comparing them; a changed key is reported in the status line. OTR encrypts only text, so files cannot be sent in such a chat. The history and the keys (`otr/` in the config folder) are saved unencrypted on this computer
 - Check marks on your own messages: ✓ sent, ✓✓ delivered, ✓✓ in green read, as far as the network and the other person's settings tell it. Telegram knows only sent and read; WhatsApp groups show at most delivered; in XMPP the other program must support it
 - Menu at the top of every chat window: **Conversation** (send a file, emotions, save the whole conversation as a text file, delete it, close), **Edit** (copy, paste, mark, delete marked messages) and **Options** (bubbles, log, settings)
 - The message box shows two lines and scrolls when the text is longer. Enter sends, and on Linux Shift+Enter starts a new line; empty lines before and after the text are left out
@@ -128,6 +129,7 @@ WhatsApp has no official interface for programs like this. Accounts can be limit
 - `src/main.c` — `osmain_sync` entry point
 - `src/gui.c` / `src/gui.h` — NAppGUI windows, buddy list, conversations, menus and dialogs
 - `src/backend.c` / `src/backend.h` — messenger model and text state persistence
+- `src/otr.c` / `src/otr.h` — OTR encryption for XMPP chats with libotr
 - `src/upload.c` / `src/upload.h` — HTTPS upload with libcurl, for files in XMPP chats
 - `src/xmpp.c` / `src/xmpp.h` — libstrophe backend and worker-thread event queue
 - `src/telegram.c` / `src/telegram.h` — TDLib JSON backend and worker-thread event queue
