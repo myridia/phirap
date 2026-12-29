@@ -14,6 +14,12 @@ show_menu() {
   printf "%s\n" '  │  5  │ Run app (./run.sh)                           │'
   printf "%s\n" '  │  6  │ Clean build files (build/, dist/)            │'
   printf "%s\n" '  │  8  │ Install everything needed to build           │'
+  printf "%s\n" '  ├─────┼──────────────────────────────────────────────┤'
+  printf "%s\n" '  │     │ TAG                                          │'
+  printf "%s\n" '  │  11 │ Show the release tags                        │'
+  printf "%s\n" '  │  12 │ Release a new version (tag and push)         │'
+  printf "%s\n" '  │  13 │ Open the releases page                       │'
+  printf "%s\n" '  ├─────┼──────────────────────────────────────────────┤'
   printf "%s\n" '  │  0  │ Exit                                         │'
   printf "%s\n" '  └─────┴──────────────────────────────────────────────┘'
 }
@@ -245,6 +251,12 @@ while true; do
   elif [ "$task" = "8" ]; then
     printf "  ...installing all dependencies\n"
     run_task 8 install_all.sh
+  elif [ "$task" = "11" ]; then
+    run_task 11 tag_show.sh
+  elif [ "$task" = "12" ]; then
+    run_task 12 tag_release.sh
+  elif [ "$task" = "13" ]; then
+    run_task 13 tag_open.sh
   else
     printf "  Unknown task: %s\n" "$task"
   fi
