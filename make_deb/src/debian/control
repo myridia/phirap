@@ -30,6 +30,7 @@ Depends:
  ca-certificates,
  libcurl4 | libcurl3-gnutls,
 Recommends:
+ ffmpeg,
  fonts-noto-color-emoji,
  hunspell-en-us,
 Description: desktop messenger with a classic buddy list

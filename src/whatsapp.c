@@ -559,7 +559,7 @@ bool_t cal_whatsapp_revoke(WhatsappBackend *backend, const char_t *jid, const ch
 bool_t cal_whatsapp_send_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,
                               const CalFile *file, const bool_t photo)
 {
-    const char_t *fields[9];
+    const char_t *fields[10];
     char_t width[16];
     char_t height[16];
     char_t seconds[16];
@@ -578,7 +578,8 @@ bool_t cal_whatsapp_send_file(WhatsappBackend *backend, const char_t *jid, const
     fields[6] = height;
     fields[7] = seconds;
     fields[8] = file->caption;
-    return i_write_line(backend, fields, 9);
+    fields[9] = file->poster != NULL ? file->poster : "";
+    return i_write_line(backend, fields, 10);
 }
 
 bool_t cal_whatsapp_fetch_file(WhatsappBackend *backend, const char_t *jid, const char_t *id,

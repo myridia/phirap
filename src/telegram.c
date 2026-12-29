@@ -122,6 +122,8 @@ static void i_clear_queues(TelegramBackend *backend)
     {
         cal_text_free(&backend->outgoing[backend->out_head].body);
         cal_text_free(&backend->outgoing[backend->out_head].path);
+        cal_text_free(&backend->outgoing[backend->out_head].poster);
+        cal_text_free(&backend->outgoing[backend->out_head].thumbnail);
         backend->out_head = (backend->out_head + 1) % CAL_TG_MAX_OUT;
     }
     backend->event_head = 0;
@@ -2298,22 +2300,40 @@ static void i_send_photo(struct TdJson *client, const CalTelegramOut *item)
     cal_text_free(&path);
 }
 
+static char_t *i_video_pictures(const CalTelegramOut *item)
+{
+    char_t *poster = item->poster != NULL ? i_escaped_copy(item->poster) : NULL;
+    char_t *thumbnail = item->thumbnail != NULL ? i_escaped_copy(item->thumbnail) : NULL;
+    char_t *result = NULL;
+
+    if (poster != NULL && thumbnail != NULL)
+        result = cal_text_format("\"thumbnail\":{\"@type\":\"inputThumbnail\","
+                                 "\"thumbnail\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},"
+                                 "\"width\":0,\"height\":0},"
+                                 "\"cover\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},",
+                                 thumbnail, poster);
+    cal_text_free(&thumbnail);
+    cal_text_free(&poster);
+    return result;
+}
+
 static void i_send_file(struct TdJson *client, const CalTelegramOut *item)
 {
     char_t chat_id[256];
     char_t *path = i_escaped_copy(item->path);
     char_t *caption = i_escaped_copy(item->body);
+    char_t *pictures = item->video == TRUE ? i_video_pictures(item) : NULL;
     char_t *content = NULL;
     char_t *request = NULL;
 
     i_json_escape(chat_id, sizeof(chat_id), item->jid);
     if (path != NULL && item->video == TRUE)
         content = cal_text_format("\"@type\":\"inputMessageVideo\",\"video\":{\"@type\":\"inputVideo\","
-                                  "\"video\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},"
+                                  "\"video\":{\"@type\":\"inputFileLocal\",\"path\":\"%s\"},%s"
                                   "\"duration\":%u,\"width\":%u,\"height\":%u,"
                                   "\"supports_streaming\":true}",
-                                  path, (unsigned)item->seconds, (unsigned)item->width,
-                                  (unsigned)item->height);
+                                  path, pictures != NULL ? pictures : "", (unsigned)item->seconds,
+                                  (unsigned)item->width, (unsigned)item->height);
     else if (path != NULL)
         content = cal_text_format("\"@type\":\"inputMessageDocument\","
                                   "\"document\":{\"@type\":\"inputDocument\","
@@ -2328,6 +2348,7 @@ static void i_send_file(struct TdJson *client, const CalTelegramOut *item)
         td_json_client_send(client, request);
     cal_text_free(&request);
     cal_text_free(&content);
+    cal_text_free(&pictures);
     cal_text_free(&caption);
     cal_text_free(&path);
 }
@@ -2413,6 +2434,8 @@ static void i_process_outgoing(TelegramBackend *backend, struct TdJson *client)
             i_send_revoke(backend, client, &item);
         cal_text_free(&item.body);
         cal_text_free(&item.path);
+        cal_text_free(&item.poster);
+        cal_text_free(&item.thumbnail);
     }
 }
 
@@ -2721,6 +2744,11 @@ bool_t cal_telegram_send_file(TelegramBackend *backend, const char_t *chat_id, c
     bstd_sprintf(item.id, sizeof(item.id), "%s", id);
     item.body = cal_text_copy(file->caption);
     item.path = cal_text_copy(file->path);
+    if (file->poster != NULL && file->thumbnail != NULL)
+    {
+        item.poster = cal_text_copy(file->poster);
+        item.thumbnail = cal_text_copy(file->thumbnail);
+    }
     item.video = file->video;
     item.seconds = file->seconds;
     item.width = file->width;
@@ -2729,6 +2757,8 @@ bool_t cal_telegram_send_file(TelegramBackend *backend, const char_t *chat_id, c
         return TRUE;
     cal_text_free(&item.body);
     cal_text_free(&item.path);
+    cal_text_free(&item.poster);
+    cal_text_free(&item.thumbnail);
     return FALSE;
 }
 

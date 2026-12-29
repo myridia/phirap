@@ -8,6 +8,7 @@
 #include "link.h"
 #include "mp4.h"
 #include "photo.h"
+#include "process.h"
 #include "spell.h"
 #include "text.h"
 #include "theme.h"
@@ -45,6 +46,8 @@
 #define CAL_PICTURE_MAX_BYTES 10485760
 #define CAL_PICTURE_MAX_SIDE 9000
 #define CAL_XMPP_PHOTO_SIDE 2560
+#define CAL_POSTER_SIDE 1280
+#define CAL_THUMBNAIL_SIDE 320
 #define CAL_XMPP_PNG_BYTES 1048576
 #define CAL_CAPTION_MAX 1000
 #define CAL_WAITING 64
@@ -3911,6 +3914,96 @@ static void i_offer_photo(Chat *chat, const char_t *chosen)
     i_focus_input(chat->app, chat);
 }
 
+static byte_t *i_video_frame(const char_t *path, uint32_t *size)
+{
+    CalProcess *process = cal_process_video_frame(path);
+    byte_t *data = NULL;
+    uint32_t used = 0;
+    uint32_t room = 0;
+    bool_t more = process != NULL ? TRUE : FALSE;
+    bool_t failed = FALSE;
+
+    *size = 0;
+    while (more == TRUE)
+    {
+        unsigned int count = 0;
+
+        if (room - used < 65536)
+        {
+            byte_t *larger = room < CAL_PICTURE_MAX_BYTES ? (byte_t *)realloc(data, room + 1048576) : NULL;
+
+            if (larger != NULL)
+            {
+                data = larger;
+                room += 1048576;
+            }
+            else
+            {
+                failed = TRUE;
+                used = 0;
+                if (data == NULL)
+                    break;
+            }
+        }
+        if (cal_process_read(process, data + used, 65536, &count) == 0 || count == 0)
+            more = FALSE;
+        used += count;
+    }
+    cal_process_finish(&process);
+    if (used == 0 || failed == TRUE)
+    {
+        free(data);
+        return NULL;
+    }
+    *size = used;
+    return data;
+}
+
+static char_t *i_save_poster(const Image *image, const uint32_t orientation, const uint32_t side)
+{
+    Image *upright = cal_photo_upright(image, orientation, side);
+    char_t target[1200];
+    char_t *result = NULL;
+
+    if (upright == NULL)
+        return NULL;
+    if (image_codec(upright, ekJPG) == TRUE
+        && cal_backend_sent_photo_path(target, sizeof(target)) == TRUE
+        && image_to_file(upright, target, NULL) == TRUE)
+        result = cal_text_copy(target);
+    image_destroy(&upright);
+    return result;
+}
+
+static void i_video_poster(const char_t *path, char_t **poster, char_t **thumbnail)
+{
+    uint32_t size = 0;
+    byte_t *data = cal_mp4_cover(path, &size);
+
+    if (data != NULL && i_photo_is_complete(data, size, CAL_PICTURE_MAX_SIDE, size / 2) == FALSE)
+    {
+        free(data);
+        data = NULL;
+    }
+    if (data == NULL)
+        data = i_video_frame(path, &size);
+    if (data != NULL && size <= CAL_PICTURE_MAX_BYTES
+        && i_photo_is_complete(data, size, CAL_PICTURE_MAX_SIDE, size / 2) == TRUE)
+    {
+        Image *image = image_from_data(data, size);
+
+        if (image != NULL)
+        {
+            const uint32_t orientation = cal_photo_orientation(data, size);
+
+            *poster = i_save_poster(image, orientation, CAL_POSTER_SIDE);
+            *thumbnail = i_save_poster(image, orientation, CAL_THUMBNAIL_SIDE);
+            image_destroy(&image);
+        }
+    }
+    free(data);
+}
+
 static void i_offer_file(Chat *chat, const char_t *path)
 {
     static const char_t *photos[] = {"jpg", "jpeg", "png", "webp"};
@@ -3954,7 +4047,14 @@ static void i_offer_file(Chat *chat, const char_t *path)
     cal_text_free(&info);
     if (caption != NULL)
     {
+        char_t *poster = NULL;
+        char_t *thumbnail = NULL;
+
+        if (file.video == TRUE && i_is_xmpp_chat(chat) == FALSE)
+            i_video_poster(path, &poster, &thumbnail);
         file.caption = caption;
+        file.poster = poster;
+        file.thumbnail = thumbnail;
         if (cal_backend_send_file(chat->app->backend, i_chat_index(chat->app, chat), &file) == TRUE)
         {
             cal_backend_store(chat->app->backend);
@@ -3965,6 +4065,8 @@ static void i_offer_file(Chat *chat, const char_t *path)
         {
             i_show_notice(chat, "The file could not be sent. Is this account connected?");
         }
+        cal_text_free(&thumbnail);
+        cal_text_free(&poster);
         cal_text_free(&caption);
     }
     i_focus_input(chat->app, chat);

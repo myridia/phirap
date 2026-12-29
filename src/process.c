@@ -75,6 +75,12 @@ CalProcess *cal_process_start(const char *program)
     return process;
 }
 
+CalProcess *cal_process_video_frame(const char *video)
+{
+    (void)video;
+    return NULL;
+}
+
 int cal_process_read(CalProcess *process, unsigned char *data, unsigned int size, unsigned int *received)
 {
     DWORD count = 0;
@@ -122,15 +128,16 @@ struct _cal_process_t
     bool_t input;
 };
 
-static char *i_command(const char *program)
+static char *i_command(const char *before, const char *program, const char *after)
 {
-    char *command = (char *)malloc(strlen(program) * 4 + 8);
+    char *command = (char *)malloc(strlen(before) + strlen(program) * 4 + strlen(after) + 3);
     char *out = command;
 
     if (command == NULL)
         return NULL;
-    memcpy(out, "exec '", 6);
-    out += 6;
+    strcpy(out, before);
+    out += strlen(before);
+    *out++ = '\'';
     for (; *program != '\0'; program += 1)
     {
         if (*program == '\'')
@@ -144,13 +151,12 @@ static char *i_command(const char *program)
         }
     }
     *out++ = '\'';
-    *out = '\0';
+    strcpy(out, after);
     return command;
 }
 
-CalProcess *cal_process_start(const char *program)
+static CalProcess *i_start(char *command)
 {
-    char *command = i_command(program);
     CalProcess *process = (CalProcess *)calloc(1, sizeof(CalProcess));
 
     if (command != NULL && process != NULL)
@@ -164,6 +170,17 @@ CalProcess *cal_process_start(const char *program)
     if (process != NULL)
         process->input = TRUE;
     return process;
+}
+
+CalProcess *cal_process_start(const char *program)
+{
+    return i_start(i_command("exec ", program, ""));
+}
+
+CalProcess *cal_process_video_frame(const char *video)
+{
+    return i_start(i_command("exec ffmpeg -nostdin -v error -i ", video,
+                             " -map 0:V:0 -frames:v 1 -vf thumbnail=30 -q:v 3 -f mjpeg - 2>/dev/null"));
 }
 
 int cal_process_read(CalProcess *process, unsigned char *data, unsigned int size, unsigned int *received)

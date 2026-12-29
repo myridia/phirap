@@ -67,6 +67,8 @@ typedef struct _cal_tg_out_t
     char_t text[256];
     char_t *body;
     char_t *path;
+    char_t *poster;
+    char_t *thumbnail;
     uint32_t width;
     uint32_t height;
     uint32_t seconds;
