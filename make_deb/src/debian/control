@@ -12,6 +12,7 @@ Build-Depends:
  libexpat1-dev,
  libglu1-mesa-dev,
  libgtk-3-dev,
+ libotr5-dev,
  libssl-dev,
  libstrophe-dev,
  libwebp-dev,

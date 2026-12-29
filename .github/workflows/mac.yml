@@ -30,7 +30,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Dependencies
-        run: brew install pkgconf openssl@3 expat libstrophe tdlib webp dylibbundler
+        run: brew install pkgconf openssl@3 expat libstrophe libotr tdlib webp dylibbundler
 
       - name: Nappgui
         run: |
@@ -68,7 +68,7 @@ jobs:
 
       - name: Build
         run: |
-          cmake -G Xcode -S . -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
+          cmake -G Xcode -S . -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DPHIRAP_REQUIRE_XMPP=ON -DPHIRAP_REQUIRE_OTR=ON -DPHIRAP_REQUIRE_TELEGRAM=ON -DPHIRAP_REQUIRE_WHATSAPP=ON
           cmake --build build --config Release
 
       - name: Package

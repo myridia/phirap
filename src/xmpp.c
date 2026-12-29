@@ -14,6 +14,8 @@
 #define CAL_XMPP_CHAT_STATES "http://jabber.org/protocol/chatstates"
 #define CAL_XMPP_RECEIPTS "urn:xmpp:receipts"
 #define CAL_XMPP_MARKERS "urn:xmpp:chat-markers:0"
+#define CAL_XMPP_CARBONS "urn:xmpp:carbons:2"
+#define CAL_XMPP_HINTS "urn:xmpp:hints"
 #define CAL_XMPP_DISCO_INFO "http://jabber.org/protocol/disco#info"
 #define CAL_XMPP_DISCO_ITEMS "http://jabber.org/protocol/disco#items"
 #define CAL_XMPP_UPLOAD "urn:xmpp:http:upload:0"
@@ -62,6 +64,13 @@ typedef struct _xmpp_upload_t
     uint32_t percent;
     uint32_t shown;
 } XmppUpload;
+
+typedef struct _xmpp_secret_t
+{
+    char_t jid[128];
+    cal_otr_state_t state;
+    bool_t online;
+} XmppSecret;
 #endif
 
 struct _xmpp_backend_t
@@ -76,6 +85,7 @@ struct _xmpp_backend_t
     char_t jid[128];
     char_t password[128];
     char_t server[128];
+    char_t otr_folder[1100];
     char_t status_text[128];
     cal_status_t status;
 #if PHIRAP_HAVE_XMPP
@@ -93,6 +103,12 @@ struct _xmpp_backend_t
     uint64_t service_limit;
     char_t asked[CAL_XMPP_SERVICES][128];
     uint32_t asked_count;
+    CalOtr *otr;
+    char_t otr_jid[128];
+    bool_t otr_ending;
+    char_t otr_key[CAL_OTR_KEY_SIZE];
+    XmppSecret *secrets;
+    uint32_t secret_count;
     bool_t running;
     bool_t connected;
 #endif
@@ -213,6 +229,7 @@ static void i_xmpp_lib_init(void)
     bmutex_lock(mutex);
     if (i_xmpp_lib_users == 0)
         xmpp_initialize();
+    cal_otr_init();
     i_xmpp_lib_users += 1;
     bmutex_unlock(mutex);
 }
@@ -393,15 +410,26 @@ static void i_send_roster_add(XmppBackend *backend, const char_t *jid, const cha
     }
 }
 
+static int i_out_handler(xmpp_ctx_t *ctx, void *userdata);
+
 static int i_stop_handler(xmpp_ctx_t *ctx, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
     bool_t stop;
+    bool_t connected;
 
     bmutex_lock(backend->mutex);
     stop = backend->running == FALSE;
+    connected = backend->connected;
     bmutex_unlock(backend->mutex);
 
+    if (stop == TRUE && connected == TRUE && backend->otr != NULL && backend->otr_ending == FALSE)
+    {
+        backend->otr_ending = TRUE;
+        i_out_handler(ctx, backend);
+        cal_otr_stop_all(backend->otr);
+        return 1;
+    }
     if (stop == TRUE)
     {
         xmpp_stop(ctx);
@@ -440,12 +468,178 @@ static void i_add_chat_state(xmpp_ctx_t *ctx, xmpp_stanza_t *message, const char
     xmpp_stanza_release(child);
 }
 
+static void i_add_otr_hints(xmpp_ctx_t *ctx, xmpp_stanza_t *message)
+{
+    i_add_empty(ctx, message, "private", CAL_XMPP_CARBONS);
+    i_add_empty(ctx, message, "no-copy", CAL_XMPP_HINTS);
+    i_add_empty(ctx, message, "no-permanent-store", CAL_XMPP_HINTS);
+}
+
+static void i_otr_event(XmppBackend *backend, const char_t *jid, const char_t *id, const char_t *text)
+{
+    CalXmppEvent event;
+
+    memset(&event, 0, sizeof(event));
+    event.type = ekCAL_XMPP_EVENT_OTR;
+    bstd_sprintf(event.jid, sizeof(event.jid), "%s", jid);
+    bstd_sprintf(event.id, sizeof(event.id), "%s", id);
+    bstd_sprintf(event.text, sizeof(event.text), "%s", text);
+    i_push_event(backend, &event);
+}
+
+static void i_OnOtrSend(void *data, const char *jid, const char *text)
+{
+    XmppBackend *backend = (XmppBackend *)data;
+    xmpp_stanza_t *message;
+    bool_t connected;
+
+    bmutex_lock(backend->mutex);
+    connected = backend->connected;
+    bmutex_unlock(backend->mutex);
+    if (connected == FALSE)
+        return;
+    message = xmpp_message_new(backend->ctx, "chat", jid, NULL);
+    if (message == NULL)
+        return;
+    xmpp_message_set_body(message, text);
+    i_add_otr_hints(backend->ctx, message);
+    xmpp_send(backend->conn, message);
+    xmpp_stanza_release(message);
+}
+
+static void i_OnOtrNote(void *data, const char *jid, const char *text)
+{
+    i_otr_event((XmppBackend *)data, jid, "", text);
+}
+
+static XmppSecret *i_secret(XmppBackend *backend, const char *jid)
+{
+    uint32_t i;
+
+    for (i = 0; i < backend->secret_count; i += 1)
+    {
+        if (cal_otr_same_address(backend->secrets[i].jid, jid) != 0)
+            return &backend->secrets[i];
+    }
+    {
+        XmppSecret *larger = (XmppSecret *)realloc(backend->secrets, (i + 1) * sizeof(XmppSecret));
+
+        if (larger == NULL)
+            return NULL;
+        backend->secrets = larger;
+        backend->secret_count += 1;
+        memset(&larger[i], 0, sizeof(XmppSecret));
+        bstd_sprintf(larger[i].jid, sizeof(larger[i].jid), "%s", jid);
+        return &larger[i];
+    }
+}
+
+static void i_otr_presence(XmppBackend *backend, const char_t *jid, const bool_t online)
+{
+    XmppSecret *secret;
+    bool_t arrived = FALSE;
+
+    if (backend->otr == NULL || cal_otr_is_known(backend->otr, jid) == 0)
+        return;
+    bmutex_lock(backend->mutex);
+    secret = i_secret(backend, jid);
+    if (secret != NULL)
+    {
+        arrived = online == TRUE && secret->online == FALSE ? TRUE : FALSE;
+        secret->online = online;
+    }
+    bmutex_unlock(backend->mutex);
+    if (arrived == TRUE)
+        cal_otr_start(backend->otr, jid);
+}
+
+static void i_OnOtrChanged(void *data, const char *jid, const cal_otr_state_t state)
+{
+    XmppBackend *backend = (XmppBackend *)data;
+    XmppSecret *secret;
+
+    bmutex_lock(backend->mutex);
+    secret = i_secret(backend, jid);
+    if (secret != NULL)
+        secret->state = state;
+    bmutex_unlock(backend->mutex);
+    i_otr_event(backend, jid, "",
+                state == ekCAL_OTR_ON ? "Messages are now encrypted (OTR)"
+                : state == ekCAL_OTR_ENDED ? "The contact has ended the encryption"
+                                           : "Messages are no longer encrypted");
+}
+
+static void i_close_otr(XmppBackend *backend)
+{
+    cal_otr_destroy(&backend->otr);
+    bmutex_lock(backend->mutex);
+    free(backend->secrets);
+    backend->secrets = NULL;
+    backend->secret_count = 0;
+    backend->otr_key[0] = '\0';
+    bmutex_unlock(backend->mutex);
+}
+
+static void i_open_otr(XmppBackend *backend, const char_t *jid)
+{
+    CalOtrCalls calls;
+    char_t key[CAL_OTR_KEY_SIZE];
+    uint32_t i;
+
+    backend->otr_ending = FALSE;
+    bmutex_lock(backend->mutex);
+    for (i = 0; i < backend->secret_count; i += 1)
+        backend->secrets[i].online = FALSE;
+    bmutex_unlock(backend->mutex);
+    if (backend->otr != NULL && cal_otr_same_address(backend->otr_jid, jid) != 0)
+        return;
+    i_close_otr(backend);
+    calls.data = backend;
+    calls.send = i_OnOtrSend;
+    calls.note = i_OnOtrNote;
+    calls.changed = i_OnOtrChanged;
+    bstd_sprintf(backend->otr_jid, sizeof(backend->otr_jid), "%s", jid);
+    backend->otr = cal_otr_create(jid, backend->otr_folder, &calls);
+    if (backend->otr == NULL)
+        return;
+    cal_otr_own_key(backend->otr, key);
+    bmutex_lock(backend->mutex);
+    bstd_sprintf(backend->otr_key, sizeof(backend->otr_key), "%s", key);
+    bmutex_unlock(backend->mutex);
+}
+
+static void i_send_text(XmppBackend *backend, const CalXmppOut *item)
+{
+    xmpp_ctx_t *ctx = backend->ctx;
+    char_t *wire = backend->otr != NULL ? cal_otr_sending(backend->otr, item->jid, item->body)
+                                        : cal_text_copy(item->body);
+    xmpp_stanza_t *message = wire != NULL ? xmpp_message_new(ctx, "chat", item->jid, item->name) : NULL;
+
+    if (message != NULL)
+    {
+        xmpp_message_set_body(message, wire);
+        i_want_receipt(ctx, message);
+        i_add_chat_state(ctx, message, "active");
+        if (backend->otr != NULL && cal_otr_is_message(wire) != 0)
+            i_add_otr_hints(ctx, message);
+        xmpp_send(backend->conn, message);
+        xmpp_stanza_release(message);
+    }
+    else
+    {
+        i_otr_event(backend, item->jid, item->name, "Your last message could not be encrypted and was NOT sent");
+    }
+    cal_text_free(&wire);
+}
+
 static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
     CalXmppOut item;
     bool_t connected;
 
+    if (backend->otr != NULL)
+        cal_otr_poll(backend->otr);
     while (i_pop_out(backend, &item) == TRUE)
     {
         bmutex_lock(backend->mutex);
@@ -460,15 +654,17 @@ static int i_out_handler(xmpp_ctx_t *ctx, void *userdata)
 
         if (item.type == ekCAL_XMPP_OUT_MESSAGE)
         {
-            xmpp_stanza_t *message = xmpp_message_new(ctx, "chat", item.jid, item.name);
-            if (message != NULL)
-            {
-                xmpp_message_set_body(message, item.body);
-                i_want_receipt(ctx, message);
-                i_add_chat_state(ctx, message, "active");
-                xmpp_send(backend->conn, message);
-                xmpp_stanza_release(message);
-            }
+            i_send_text(backend, &item);
+        }
+        else if (item.type == ekCAL_XMPP_OUT_OTR_START)
+        {
+            if (backend->otr != NULL)
+                cal_otr_start(backend->otr, item.jid);
+        }
+        else if (item.type == ekCAL_XMPP_OUT_OTR_STOP)
+        {
+            if (backend->otr != NULL)
+                cal_otr_stop(backend->otr, item.jid);
         }
         else if (item.type == ekCAL_XMPP_OUT_STATE)
         {
@@ -978,7 +1174,11 @@ static int i_upload_handler(xmpp_ctx_t *ctx, void *userdata)
         else if (state == ekUPLOAD_NEW)
         {
             upload->waited += 1;
-            if (backend->service[0] == '\0')
+            if (backend->otr != NULL && cal_otr_state(backend->otr, upload->jid) != ekCAL_OTR_OFF)
+            {
+                i_upload_failed(backend, upload, "The file was not sent: OTR encrypts only text.");
+            }
+            else if (backend->service[0] == '\0')
             {
                 if (upload->waited > CAL_UPLOAD_TICKS(10))
                     i_upload_failed(backend, upload, "Your XMPP server does not offer sending files.");
@@ -1403,6 +1603,16 @@ static bool_t i_read_receipt(XmppBackend *backend, xmpp_ctx_t *ctx, xmpp_stanza_
     return FALSE;
 }
 
+static char_t *i_otr_text(XmppBackend *backend, xmpp_stanza_t *stanza, const char_t *from,
+                          const char_t *body)
+{
+    if (xmpp_stanza_get_child_by_ns(stanza, "jabber:x:oob") == NULL)
+        return cal_otr_receiving(backend->otr, from, body);
+    if (cal_otr_state(backend->otr, from) == ekCAL_OTR_OFF)
+        return cal_text_copy(body);
+    return cal_text_format("⚠ Not encrypted: %s", body);
+}
+
 static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *userdata)
 {
     XmppBackend *backend = (XmppBackend *)userdata;
@@ -1422,6 +1632,16 @@ static int i_message_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *use
 
     memset(&event, 0, sizeof(event));
     event.body = i_message_text(ctx, stanza);
+    if (event.body != NULL && backend->otr != NULL
+        && (type == NULL || strcmp(type, "chat") == 0 || strcmp(type, "normal") == 0))
+    {
+        char_t *text = i_otr_text(backend, stanza, from, event.body);
+
+        cal_text_free(&event.body);
+        if (text == NULL)
+            return 1;
+        event.body = text;
+    }
     if (event.body == NULL)
     {
         xmpp_stanza_t *state = xmpp_stanza_get_child_by_ns(stanza, CAL_XMPP_CHAT_STATES);
@@ -1505,6 +1725,8 @@ static int i_presence_handler(xmpp_conn_t *conn, xmpp_stanza_t *stanza, void *us
     status_text = status_child != NULL ? xmpp_stanza_get_text_ptr(status_child) : NULL;
     bstd_sprintf(event.text, sizeof(event.text), "%s", status_text != NULL ? status_text : "");
     i_push_event(backend, &event);
+    if (xmpp_stanza_get_type(stanza) == NULL || event.status == ekCAL_OFFLINE)
+        i_otr_presence(backend, event.jid, event.status != ekCAL_OFFLINE ? TRUE : FALSE);
     if (event.status != ekCAL_OFFLINE)
         i_photo_presence(backend, conn, stanza, event.jid);
 
@@ -1572,6 +1794,7 @@ static uint32_t i_thread_main(XmppBackend *backend)
     bstd_sprintf(server, sizeof(server), "%s", backend->server);
     bmutex_unlock(backend->mutex);
 
+    i_open_otr(backend, jid);
     xmpp_conn_set_flags(conn, XMPP_CONN_FLAG_MANDATORY_TLS);
     i_set_certificates(conn);
     xmpp_conn_set_jid(conn, jid);
@@ -1611,6 +1834,7 @@ void cal_xmpp_destroy(XmppBackend **backend)
 
 #if PHIRAP_HAVE_XMPP
     i_stop_thread(*backend);
+    i_close_otr(*backend);
 #endif
     i_clear_queues(*backend);
     bmutex_close(&(*backend)->mutex);
@@ -1626,7 +1850,8 @@ bool_t cal_xmpp_available(void)
 #endif
 }
 
-bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *password, const char_t *server)
+bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *password, const char_t *server,
+                        const char_t *otr_folder)
 {
     if (backend == NULL || jid == NULL || jid[0] == '\0')
         return FALSE;
@@ -1640,6 +1865,7 @@ bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *p
                  password != NULL ? password : "");
     bstd_sprintf(backend->server, sizeof(backend->server), "%s",
                  server != NULL ? server : "");
+    bstd_sprintf(backend->otr_folder, sizeof(backend->otr_folder), "%s", otr_folder);
     backend->connected = FALSE;
     backend->upload_stop = FALSE;
     backend->running = TRUE;
@@ -1658,6 +1884,7 @@ bool_t cal_xmpp_connect(XmppBackend *backend, const char_t *jid, const char_t *p
 
     return TRUE;
 #else
+    unref(otr_folder);
     i_connection_event(backend, "XMPP unavailable: build with libstrophe");
     return FALSE;
 #endif
@@ -1900,6 +2127,54 @@ bool_t cal_xmpp_add_buddy(XmppBackend *backend, const char_t *jid, const char_t 
     item.type = ekCAL_XMPP_OUT_ADD;
     bstd_sprintf(item.jid, sizeof(item.jid), "%s", jid);
     bstd_sprintf(item.name, sizeof(item.name), "%s", name != NULL ? name : "");
+    return i_push_out(backend, &item);
+}
+
+void cal_xmpp_otr_key(XmppBackend *backend, char_t key[CAL_OTR_KEY_SIZE])
+{
+    key[0] = '\0';
+#if PHIRAP_HAVE_XMPP
+    if (backend == NULL)
+        return;
+    bmutex_lock(backend->mutex);
+    bstd_sprintf(key, CAL_OTR_KEY_SIZE, "%s", backend->otr_key);
+    bmutex_unlock(backend->mutex);
+#else
+    unref(backend);
+#endif
+}
+
+cal_otr_state_t cal_xmpp_otr_state(XmppBackend *backend, const char_t *jid)
+{
+    cal_otr_state_t state = ekCAL_OTR_OFF;
+#if PHIRAP_HAVE_XMPP
+    uint32_t i;
+
+    if (backend == NULL)
+        return state;
+    bmutex_lock(backend->mutex);
+    for (i = 0; i < backend->secret_count; i += 1)
+    {
+        if (cal_otr_same_address(backend->secrets[i].jid, jid) != 0)
+            state = backend->secrets[i].state;
+    }
+    bmutex_unlock(backend->mutex);
+#else
+    unref(backend);
+    unref(jid);
+#endif
+    return state;
+}
+
+bool_t cal_xmpp_otr_restart(XmppBackend *backend, const char_t *jid, const bool_t encrypted)
+{
+    CalXmppOut item;
+
+    if (backend == NULL || cal_xmpp_available() == FALSE || cal_xmpp_is_connected(backend) == FALSE)
+        return FALSE;
+    memset(&item, 0, sizeof(item));
+    item.type = encrypted == TRUE ? ekCAL_XMPP_OUT_OTR_START : ekCAL_XMPP_OUT_OTR_STOP;
+    bstd_sprintf(item.jid, sizeof(item.jid), "%s", jid);
     return i_push_out(backend, &item);
 }
 

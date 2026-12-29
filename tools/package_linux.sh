@@ -11,7 +11,7 @@ rm -rf "$OUT" "$OUT.tar.gz"
 mkdir -p "$OUT/lib"
 cp "$BIN/phirap" "$BIN/phirap-whatsapp" LICENSE phirap.svg "$OUT/"
 
-for name in libtdjson libstrophe libwebp libenchant-2; do
+for name in libtdjson libstrophe libotr libwebp libenchant-2; do
   ldd "$BIN/phirap" | awk -v name="$name" 'index($1, name ".") == 1 && $3 ~ /^\// { print $1, $3 }' > "$OUT/lib/list"
   if [ ! -s "$OUT/lib/list" ]; then
     printf "%s is not linked into phirap.\n" "$name" >&2

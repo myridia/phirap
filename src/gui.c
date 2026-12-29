@@ -110,6 +110,8 @@ static void i_focus_input(App *app, Chat *chat);
 static void i_refresh_chat(Chat *chat);
 static bool_t i_ask_delete(Chat *chat, const char_t *text);
 static void i_show_notice(Chat *chat, const char_t *text);
+static void i_restart_otr(Chat *chat, const bool_t encrypted);
+static real32_t i_measure(const Font *font, const char_t *text, const uint32_t length);
 
 typedef struct _span_t
 {
@@ -1752,6 +1754,43 @@ static void i_OnListExit(App *app, Event *e)
     unref(e);
 }
 
+static const char_t *i_otr_label(const cal_otr_state_t state)
+{
+    return state == ekCAL_OTR_ON ? "🔒 Encrypted"
+           : state == ekCAL_OTR_ENDED ? "🔓 Encryption ended" : "🔓 Not encrypted";
+}
+
+static real32_t i_lock_width(Chat *chat)
+{
+    const App *app = chat->app;
+    const uint32_t index = i_chat_index(chat->app, chat);
+    char_t key[CAL_OTR_KEY_SIZE];
+    const char_t *label;
+
+    if (index >= PHIRAP_MAX_BUDDIES
+        || cal_backend_otr_key(app->backend, cal_backend_buddy_account(app->backend, index), key) == FALSE)
+        return 0;
+    label = i_otr_label(cal_backend_otr_state(app->backend, index));
+    return i_measure(app->list_small, label, (uint32_t)strlen(label)) + 20 * i_scale;
+}
+
+static void i_OnHeaderClick(Chat *chat, Event *e)
+{
+    const EvMouse *p = event_params(e, EvMouse);
+    const real32_t lock = i_lock_width(chat);
+    S2Df size;
+
+    view_get_size(chat->header, &size);
+    if (lock > 0 && p->x >= size.width - lock)
+    {
+        if (cal_backend_otr_state(chat->app->backend, i_chat_index(chat->app, chat)) == ekCAL_OTR_ON)
+            i_set_status(chat->app, "This conversation is encrypted (OTR).");
+        else
+            i_restart_otr(chat, TRUE);
+    }
+    i_focus_input(chat->app, chat);
+}
+
 static void i_OnChatHeader(Chat *chat, Event *e)
 {
     const EvDraw *p = event_params(e, EvDraw);
@@ -1762,6 +1801,8 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     const CalBuddy *buddy = cal_backend_buddy(app->backend, index);
     const Image *photo;
     cal_status_t status;
+    const cal_otr_state_t otr = cal_backend_otr_state(app->backend, index);
+    const real32_t lock = i_lock_width(chat);
     char_t line[192];
     char_t *line_end;
     S2Df size;
@@ -1796,7 +1837,7 @@ static void i_OnChatHeader(Chat *chat, Event *e)
 
     draw_text_align(p->ctx, ekLEFT, ekCENTER);
     draw_text_trim(p->ctx, ekELLIPEND);
-    draw_text_width(p->ctx, size.width > text_x + 20 ? size.width - text_x - 8 : 12);
+    draw_text_width(p->ctx, size.width > text_x + lock + 20 ? size.width - text_x - lock - 8 : 12);
     draw_font(p->ctx, app->list_font);
     draw_text_color(p->ctx, gui_label_color());
     draw_text(p->ctx, buddy->name[0] != '\0' ? buddy->name : buddy->handle, text_x,
@@ -1804,6 +1845,16 @@ static void i_OnChatHeader(Chat *chat, Event *e)
     draw_font(p->ctx, app->list_small);
     draw_text_color(p->ctx, i_soft_color());
     draw_text(p->ctx, line, text_x, size.height * 0.72f);
+    if (lock == 0)
+        return;
+    draw_text_width(p->ctx, lock);
+    if (otr == ekCAL_OTR_ON)
+        draw_text_color(p->ctx, gui_alt_color(color_rgb(20, 125, 60), color_rgb(100, 210, 135)));
+    else if (otr == ekCAL_OTR_ENDED)
+        draw_text_color(p->ctx, gui_alt_color(color_rgb(185, 40, 30), color_rgb(250, 130, 115)));
+    else
+        draw_text_color(p->ctx, i_soft_color());
+    draw_text(p->ctx, i_otr_label(otr), size.width - lock + 8 * i_scale, size.height / 2);
 }
 
 static void i_write_message(TextView *view, const CalMessage *message)
@@ -4016,6 +4067,12 @@ static void i_offer_file(Chat *chat, const char_t *path)
     char_t *caption;
     CalFile file;
 
+    if (cal_backend_otr_state(chat->app->backend, i_chat_index(chat->app, chat)) != ekCAL_OTR_OFF)
+    {
+        i_show_notice(chat, "Files cannot be sent in an encrypted conversation: OTR encrypts only text, "
+                            "and the file would be readable on the server.");
+        return;
+    }
     if (bfile_lstat(path, &type, &size, NULL, NULL) == FALSE || type == ekDIRECTORY || size == 0)
     {
         i_show_notice(chat, "This cannot be sent. Choose a file that is not empty; "
@@ -4199,6 +4256,10 @@ static void i_OnChatSend(Chat *chat, Event *e)
                 i_set_status(chat->app, "Not sent: this account is not connected.");
             else if (cal_backend_buddy_status(chat->app->backend, index) == ekCAL_OFFLINE)
                 i_set_status(chat->app, "Not sent: this buddy is offline.");
+            else if (cal_backend_otr_state(chat->app->backend, index) == ekCAL_OTR_ENDED)
+                i_show_notice(chat, "Not sent: the contact has ended the encryption.\n\n"
+                                    "Choose Encrypt Again or Continue Without Encryption "
+                                    "in the Conversation menu, then send the message again.");
             else
                 i_set_status(chat->app, "Message could not be sent.");
         }
@@ -4685,6 +4746,7 @@ static void i_open_chat(App *app, const uint32_t index)
     chat->header = view_create();
     view_size(chat->header, s2df(CAL_CHAT_WIDTH * i_scale, (real32_t)i_row_height() + 8));
     view_OnDraw(chat->header, listener(chat, i_OnChatHeader, Chat));
+    view_OnClick(chat->header, listener(chat, i_OnHeaderClick, Chat));
     chat->text = i_new_textview();
     chat->rich = view_custom(TRUE, TRUE);
     chat->body = panel_create();
@@ -6984,6 +7046,50 @@ static void i_OnSettingsClose(SettingsForm *form, Event *e)
     unref(e);
 }
 
+static Layout *i_otr_keys(App *app)
+{
+    const uint32_t count = cal_backend_account_count(app->backend);
+    char_t key[CAL_OTR_KEY_SIZE];
+    Layout *layout;
+    uint32_t rows = 0;
+    uint32_t i;
+
+    for (i = 0; i < count; i += 1)
+    {
+        if (cal_backend_otr_key(app->backend, i, key) == TRUE)
+            rows += 2;
+    }
+    if (rows == 0)
+        return NULL;
+    layout = layout_create(1, rows);
+    rows = 0;
+    for (i = 0; i < count; i += 1)
+    {
+        Label *label;
+        Edit *edit;
+        char_t name[96];
+        char_t text[160];
+
+        if (cal_backend_otr_key(app->backend, i, key) == FALSE)
+            continue;
+        label = i_new_label();
+        edit = i_new_edit();
+        i_account_label(app, i, FALSE, name, sizeof(name));
+        bstd_sprintf(text, sizeof(text), "Encryption key (OTR fingerprint) of %s:", name);
+        label_text(label, text);
+        edit_text(edit, key[0] != '\0' ? key : "Will be made when this account connects");
+        edit_editable(edit, FALSE);
+        layout_label(layout, label, 0, rows);
+        layout_edit(layout, edit, 0, rows + 1);
+        layout_vmargin(layout, rows, 4);
+        if (rows > 0)
+            layout_vmargin(layout, rows - 1, 8);
+        rows += 2;
+    }
+    layout_hexpand(layout, 0);
+    return layout;
+}
+
 static void i_OnSettings(App *app, Event *e)
 {
     Window *window = window_create(ekWINDOW_TITLE | ekWINDOW_CLOSE | ekWINDOW_ESC);
@@ -7001,6 +7107,8 @@ static void i_OnSettings(App *app, Event *e)
     PopUp *chats = popup_create();
     Label *column_label = i_new_label();
     Layout *checks;
+    Layout *keys = i_otr_keys(app);
+    const uint32_t check_rows = cal_tray_available() != 0 ? 4 : 3;
     PopUp *column = popup_create();
     PopUp *text_size = popup_create();
     Button *show_log = i_new_check();
@@ -7109,7 +7217,7 @@ static void i_OnSettings(App *app, Event *e)
     layout_hmargin(size_row, 0, 8);
     layout_hexpand(size_row, 1);
     layout_layout(layout, size_row, 0, 0);
-    checks = layout_create(1, cal_tray_available() != 0 ? 4 : 3);
+    checks = layout_create(1, check_rows + (keys != NULL ? 1 : 0));
     form.apps = i_new_check();
     button_text(form.apps, "Show the app of each contact (WhatsApp, Telegram, XMPP)");
     button_state(form.apps, app->apps == TRUE ? ekGUI_ON : ekGUI_OFF);
@@ -7131,6 +7239,11 @@ static void i_OnSettings(App *app, Event *e)
         button_OnClick(form.tray, listener(&form, i_OnShowTray, SettingsForm));
         layout_button(checks, form.tray, 0, 3);
         layout_vmargin(checks, 2, 8);
+    }
+    if (keys != NULL)
+    {
+        layout_layout(checks, keys, 0, check_rows);
+        layout_vmargin(checks, check_rows - 1, 12);
     }
     layout_layout(layout, checks, 0, 1);
     layout_label(layout, result, 0, 2);
@@ -7324,6 +7437,26 @@ static void i_OnBarSettings(App *app, Event *e)
     unref(e);
 }
 
+static void i_restart_otr(Chat *chat, const bool_t encrypted)
+{
+    if (cal_backend_otr_restart(chat->app->backend, i_chat_index(chat->app, chat), encrypted) == FALSE)
+        i_set_status(chat->app, "This account is not connected.");
+    else if (encrypted == TRUE)
+        i_set_status(chat->app, "Asking the contact to encrypt...");
+}
+
+static void i_OnBarEncrypt(Chat *chat, Event *e)
+{
+    i_restart_otr(chat, TRUE);
+    unref(e);
+}
+
+static void i_OnBarUnencrypted(Chat *chat, Event *e)
+{
+    i_restart_otr(chat, FALSE);
+    unref(e);
+}
+
 static MenuItem *i_bar_item(Menu *menu, const char_t *text, Listener *function)
 {
     MenuItem *item = menuitem_create();
@@ -7343,6 +7476,13 @@ static void i_bar_fill(Chat *chat, const uint32_t menu)
 
     if (menu == 0)
     {
+        if (cal_backend_otr_state(app->backend, i_chat_index(app, chat)) == ekCAL_OTR_ENDED)
+        {
+            i_bar_item(chat->menu, "Encrypt Again", listener(chat, i_OnBarEncrypt, Chat));
+            i_bar_item(chat->menu, "Continue Without Encryption",
+                       listener(chat, i_OnBarUnencrypted, Chat));
+            menu_add_item(chat->menu, menuitem_separator());
+        }
         if (cal_backend_can_send_photo(app->backend, i_chat_index(app, chat)) == TRUE)
             i_bar_item(chat->menu, "Send File...", listener(chat, i_OnChatPhoto, Chat));
         i_bar_item(chat->menu, "Insert Emotion...", listener(chat, i_OnChatEmotion, Chat));

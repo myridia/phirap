@@ -18,7 +18,7 @@ printf "Copying the libraries into the app\n"
 dylibbundler -od -b -x "$APP/Contents/MacOS/phirap" -d "$APP/Contents/Frameworks/" \
   -p @executable_path/../Frameworks/ -s "$(brew --prefix)/lib" < /dev/null
 
-for name in libtdjson libstrophe; do
+for name in libtdjson libstrophe libotr; do
   if ! ls "$APP/Contents/Frameworks/" | grep -q "^$name"; then
     printf "%s is not in the app.\n" "$name" >&2
     exit 1

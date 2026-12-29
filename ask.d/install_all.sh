@@ -58,18 +58,18 @@ case "$(uname -s)" in
       printf "Homebrew is required. Install it from https://brew.sh\n" >&2
       exit 1
     fi
-    brew install cmake git pkg-config openssl@3 expat libstrophe curl cjson tdlib webp go
+    brew install cmake git pkg-config openssl@3 expat libstrophe libotr curl cjson tdlib webp go
     install_nappgui
     ;;
 
   Linux)
     if command -v apt-get >/dev/null 2>&1; then
       run_sudo apt-get update
-      run_sudo apt-get install -y build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev golang-go
+      run_sudo apt-get install -y build-essential git cmake pkg-config libgtk-3-dev mesa-common-dev libglu1-mesa-dev libstrophe-dev libotr5-dev libssl-dev libexpat1-dev zlib1g-dev libcurl4-openssl-dev libcjson-dev gperf libwebp-dev libenchant-2-dev golang-go
     elif command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel golang
+      run_sudo dnf install -y gcc gcc-c++ git cmake pkgconf-pkg-config gtk3-devel mesa-libGL-devel mesa-libGLU-devel libstrophe-devel libotr-devel openssl-devel expat-devel zlib-devel libcurl-devel cjson-devel gperf libwebp-devel enchant2-devel golang
     elif command -v pacman >/dev/null 2>&1; then
-      run_sudo pacman -S --noconfirm --needed base-devel git cmake pkgconf gtk3 mesa libstrophe openssl expat zlib curl cjson gperf libwebp enchant go
+      run_sudo pacman -S --noconfirm --needed base-devel git cmake pkgconf gtk3 mesa libstrophe libotr openssl expat zlib curl cjson gperf libwebp enchant go
     else
       printf "Unsupported Linux package manager. Install NAppGUI, libstrophe, TDLib, libcurl, cJSON, OpenSSL, Expat, zlib and pkg-config manually.\n" >&2
       exit 1

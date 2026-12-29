@@ -7,6 +7,7 @@ target_compile_definitions(phirap PRIVATE
 if(PHIRAP_XMPP_TARGET)
   target_compile_definitions(phirap PRIVATE PHIRAP_HAVE_XMPP=1)
   target_link_libraries(phirap ${PHIRAP_XMPP_TARGET})
+  phirap_use_otr(phirap)
 endif()
 
 if(PHIRAP_TELEGRAM_TARGET)

@@ -3,6 +3,8 @@ project(phirap)
 
 option(PHIRAP_ENABLE_XMPP "Build the XMPP backend when libstrophe is available" ON)
 option(PHIRAP_REQUIRE_XMPP "Fail configuration when libstrophe is missing" OFF)
+option(PHIRAP_ENABLE_OTR "Encrypt XMPP chats with OTR when libotr is available" ON)
+option(PHIRAP_REQUIRE_OTR "Fail configuration when libotr is missing" OFF)
 option(PHIRAP_ENABLE_TELEGRAM "Build the Telegram backend when TDLib is available" ON)
 option(PHIRAP_REQUIRE_TELEGRAM "Fail configuration when TDLib is missing" OFF)
 option(PHIRAP_ENABLE_WHATSAPP "Build the WhatsApp helper when Go is available" ON)
